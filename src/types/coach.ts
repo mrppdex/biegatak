@@ -1,0 +1,321 @@
+import type { TodayRunForecast } from './patterns';
+
+export type CoachProvider = 'agy' | 'aistudio' | 'deepseek';
+
+export type CoachRoutineKey =
+  | 'briefing'
+  | 'debrief'
+  | 'weekly'
+  | 'interference'
+  | 'block3';
+
+export interface GeminiModelInfo {
+  id: string;
+  displayName: string;
+  description: string;
+}
+
+export interface CoachGoal {
+  distance: string;
+  distanceKm: number;
+  targetTimeSec: number;
+  targetLabel: string;
+  targetPaceSecKm: number;
+  horizon: string;
+}
+
+export interface CoachProfile {
+  athleteName: string;
+  location: {
+    name: string;
+    lat: number;
+    lon: number;
+    timezone: string;
+  };
+  goals: CoachGoal[];
+  schedule: {
+    weekdayRunTime: string;
+    weekendRunTime: string;
+    weekdayQualityMaxMin: number;
+    restDays: string[];
+    runsPerWeek: number;
+    flexibleFridayRest: boolean;
+  };
+  physiology: {
+    vdotEstimate: number;
+    thresholdPaceMps: number;
+    lthr: number;
+    maxHr: number;
+    easyHrCapBpm: number;
+    easyHrCapPctLthr: number;
+    hrZones: number[];
+  };
+  standingRules: string[];
+}
+
+export interface CoachMemoryItem {
+  id: number;
+  category: string;
+  fact: string;
+  source: string;
+  createdAt: string;
+}
+
+export interface ShoeStatusItem {
+  key: string;
+  name: string;
+  use: string;
+  baselineKm: number;
+  limitKm: number;
+  warnKm: number;
+  urgentKm: number;
+  addedKm: number;
+  totalKm: number;
+  remainingKm: number;
+  pctUsed: number;
+  alertLevel: 'ok' | 'warn' | 'urgent' | 'retire';
+  runCount: number;
+}
+
+export interface ShoeLedgerReport {
+  baselineCutoffDate: string;
+  shoes: ShoeStatusItem[];
+  recentAssignments: Array<{
+    activityId: string;
+    date: string;
+    name: string;
+    distanceKm: number;
+    shoeKey: string;
+    shoeName: string;
+    reason: string;
+    isOverride: boolean;
+  }>;
+  dateOverrides: Record<string, { shoeKey: string; reason: string }>;
+  activityOverrides: Record<string, { shoeKey: string; reason: string }>;
+}
+
+export interface ReadinessSnapshot {
+  asOfDate: string;
+  verdict: 'GREEN' | 'AMBER' | 'RED';
+  reasons: string[];
+  recommendation: string;
+  hrv: {
+    todayMs: number | null;
+    mean60Ms: number | null;
+    sd60Ms: number | null;
+    lowBoundMs: number | null;
+    highBoundMs: number | null;
+    n60: number;
+    legacyLowDaysInLast3: number;
+    legacyRuleTriggered: boolean;
+    todayZ: number | null;
+    lnMean60: number | null;
+    lnSd60: number | null;
+    swcLowLn: number | null;
+    swcHighLn: number | null;
+    lnMean7: number | null;
+    lnCv7Pct: number | null;
+    rawCv7Pct: number | null;
+    lnStatus: 'suppressed' | 'normal' | 'elevated' | 'unknown';
+    recent7Days: Array<{ date: string; hrv: number | null; rhr: number | null; sleepH: number | null }>;
+  };
+  rhr: {
+    todayBpm: number | null;
+    mean60Bpm: number | null;
+    sd60Bpm: number | null;
+    todayZ: number | null;
+  };
+  sleep: {
+    lastNightH: number | null;
+    median60H: number | null;
+    balance3dH: number | null;
+  };
+  load: {
+    ctl: number | null;
+    atl: number | null;
+    tsb: number | null;
+    ewmaAcuteRun: number;
+    ewmaChronicRun: number;
+    ewmaAcwrRun: number | null;
+    ewmaAcwrStatus: 'underloaded' | 'sweet_spot' | 'caution' | 'high_risk' | 'unknown';
+    ewmaAcuteAll: number;
+    ewmaChronicAll: number;
+    ewmaAcwrAll: number | null;
+    monotony7dRun: number | null;
+    strain7dRun: number | null;
+    monotony7dAll: number | null;
+    strain7dAll: number | null;
+    runLoad7d: number;
+    allLoad7d: number;
+  };
+  recentCrossTraining48h: Array<{
+    id: string;
+    date: string;
+    type: string;
+    name: string;
+    hoursAgo: number;
+    load: number;
+  }>;
+}
+
+export interface EfficiencyAndVdotReport {
+  vdot: {
+    current: number;
+    source: string;
+    thresholdPaceSecKm: number;
+    predictions: Array<{ distance: string; distanceKm: number; timeSec: number; paceSecKm: number }>;
+    goalGaps: Array<{
+      distance: string;
+      targetLabel: string;
+      targetTimeSec: number;
+      predictedTimeSec: number;
+      deltaSec: number;
+      targetVdot: number;
+      vdotGap: number;
+    }>;
+  };
+  paceAt145: {
+    samples: Array<{
+      activityId: string;
+      date: string;
+      name: string;
+      secsInBand: number;
+      rawPaceSecKm: number;
+      gapPaceSecKm: number | null;
+    }>;
+    recentMeanSecKm: number | null;
+    priorMeanSecKm: number | null;
+    deltaSecKm: number | null;
+  };
+  zoneDistribution28d: {
+    totalMinutes: number;
+    easyPct: number;
+    greyPct: number;
+    hardPct: number;
+    polarizedCompliant: boolean;
+  };
+  patternLab: {
+    filteredRunCount: number;
+    recent30dCerZ: number | null;
+    prior30dCerZ: number | null;
+    recent30dHrResidualBpm: number | null;
+    phenotypeCounts: Record<string, number>;
+    topDrivers: Array<{
+      key: string;
+      label: string;
+      partialRho: number;
+      qValue: number;
+      significance: string;
+      sweetSpotText: string | null;
+    }>;
+    topFlowRecipe: string | null;
+    topForcedTrap: string | null;
+    strengthLagHighlight: string | null;
+  };
+}
+
+export interface WeatherDaySlot {
+  date: string;
+  dayName: string;
+  targetTime: string;
+  tempC: number | null;
+  apparentTempC: number | null;
+  precipMm: number | null;
+  windKmh: number | null;
+  windGustsKmh: number | null;
+  windDirDeg: number | null;
+  gustAlert: boolean;
+  sunrise: string | null;
+  sunset: string | null;
+  nearbySlots: Array<{
+    time: string;
+    tempC: number | null;
+    precipMm: number | null;
+    windKmh: number | null;
+    windGustsKmh: number | null;
+  }>;
+}
+
+export interface WeatherForecastResult {
+  available: boolean;
+  locationName: string;
+  timezone: string;
+  fetchedAt: string;
+  days: WeatherDaySlot[];
+  error?: string;
+}
+
+export interface CoachActionRecord {
+  id: string;
+  threadId: string | null;
+  kind: 'upsert_workouts' | 'move_workout' | 'delete_workout';
+  title: string;
+  rationale: string;
+  payload: any;
+  warnings: string[];
+  status: 'pending' | 'approved' | 'rejected';
+  result: any;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface CoachToolTraceItem {
+  name: string;
+  args: Record<string, any>;
+  summary: string;
+  actionId?: string;
+}
+
+export interface CoachThread {
+  id: string;
+  title: string;
+  kind: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CoachMessage {
+  id: number;
+  threadId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  toolTrace: CoachToolTraceItem[];
+  actionIds: string[];
+  model: string | null;
+  createdAt: string;
+}
+
+export interface CoachDashboardResponse {
+  configured: boolean;
+  activeProvider: CoachProvider;
+  activeModel: string;
+  agyInstalled: boolean;
+  hasGeminiKey: boolean;
+  hasDeepseekKey: boolean;
+  profile: CoachProfile;
+  readiness: ReadinessSnapshot;
+  efficiency: EfficiencyAndVdotReport;
+  shoes: ShoeLedgerReport;
+  upcomingEvents: Array<{
+    id: number;
+    startDateLocal: string;
+    category: string;
+    type: string | null;
+    name: string | null;
+    description: string;
+    pairedActivityId: string | null;
+  }>;
+  weather: WeatherForecastResult;
+  memories: CoachMemoryItem[];
+  pendingActions: CoachActionRecord[];
+  todayForecast: TodayRunForecast | null;
+  latestRun: {
+    id: string;
+    date: string;
+    name: string;
+    distanceKm: number;
+    movingMin: number;
+    avgPaceSecKm: number | null;
+    avgHr: number | null;
+  } | null;
+}

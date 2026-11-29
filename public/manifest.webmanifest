@@ -1,0 +1,17 @@
+{
+  "name": "Biegatak — Running Telemetry",
+  "short_name": "Biegatak",
+  "description": "3D topographic running command center, Pattern Lab diagnostics, and AI Running Coach.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0d1216",
+  "theme_color": "#0d1216",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

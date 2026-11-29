@@ -1,0 +1,1062 @@
+import type {
+  CoachActionRecord,
+  CoachDashboardResponse,
+  CoachMemoryItem,
+  CoachMessage,
+  CoachProfile,
+  CoachProvider,
+  CoachRoutineKey,
+  CoachThread,
+  CoachToolTraceItem,
+  EfficiencyAndVdotReport,
+  GeminiModelInfo,
+  ReadinessSnapshot,
+  ShoeLedgerReport,
+} from '../types/coach';
+import { loadRuntimeConfig } from '../lib/runtimeConfig';
+import { getSnapshotState, SNAPSHOT_COACH_PROFILE } from './snapshotDataset';
+import { buildSnapshotPatternAnalysis } from './snapshotPatterns';
+
+const COACH_STORE_KEY = 'biegatak.snapshotCoachStore.v1';
+
+interface LocalCoachStore {
+  todayAnchor: string;
+  profile: CoachProfile;
+  memories: CoachMemoryItem[];
+  threads: CoachThread[];
+  messagesByThread: Record<string, CoachMessage[]>;
+  actionsById: Record<string, CoachActionRecord>;
+  nextMemoryId: number;
+  nextMessageId: number;
+}
+
+const GEMINI_CATALOG: GeminiModelInfo[] = [
+  {
+    id: 'gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash',
+    description: 'Fast, balanced reasoning model for daily running coaching & tool grounding.',
+  },
+  {
+    id: 'gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro',
+    description: 'Deep physiological & periodization analysis model.',
+  },
+  {
+    id: 'gemini-2.0-flash',
+    displayName: 'Gemini 2.0 Flash',
+    description: 'Low-latency multimodal model.',
+  },
+];
+
+const DEEPSEEK_CATALOG: GeminiModelInfo[] = [
+  {
+    id: 'deepseek-chat',
+    displayName: 'DeepSeek V3 Chat',
+    description: 'Fast analytical model for workout debriefs and training blocks.',
+  },
+  {
+    id: 'deepseek-reasoner',
+    displayName: 'DeepSeek R1 Reasoner',
+    description: 'Extended chain-of-thought reasoning for complex training plans.',
+  },
+];
+
+function buildInitialStore(): LocalCoachStore {
+  const state = getSnapshotState();
+  const today = state.todayIso;
+  const actionsById: Record<string, CoachActionRecord> = {};
+  for (const act of state.initialActions) {
+    actionsById[act.id] = act;
+  }
+
+  const threads: CoachThread[] = [
+    {
+      id: 'thread-demo-debrief',
+      title: 'Debrief: Arve Valley Threshold Cruise 5x1km',
+      kind: 'debrief',
+      createdAt: `${today}T07:25:00Z`,
+      updatedAt: `${today}T07:31:00Z`,
+    },
+    {
+      id: 'thread-demo-briefing',
+      title: 'Readiness & Alpine Climb Load Review',
+      kind: 'briefing',
+      createdAt: `${today}T06:50:00Z`,
+      updatedAt: `${today}T06:55:00Z`,
+    },
+  ];
+
+  const messagesByThread: Record<string, CoachMessage[]> = {
+    'thread-demo-debrief': [
+      {
+        id: 1,
+        threadId: 'thread-demo-debrief',
+        role: 'user',
+        content: 'Run scientific post-run debrief for [Run: i900101] and check if I am ready to progress threshold volume next week.',
+        toolTrace: [],
+        actionIds: [],
+        model: null,
+        createdAt: `${today}T07:25:00Z`,
+      },
+      {
+        id: 2,
+        threadId: 'thread-demo-debrief',
+        role: 'assistant',
+        content: [
+          '### Execution Summary — [Run: i900101]',
+          '',
+          '- **Distance / Time**: `11.42 km` in `48:45` (`4:16/km` avg, `+124 m` gain) with **97% workout compliance**.',
+          '- **Cardiac Efficiency**: `158 bpm` average (`175 bpm` peak) and **-2.1% aerobic decoupling** across the session — well inside the `<3.5%` durable aerobic threshold.',
+          '- **Mechanics**: Cadence averaged `180 spm` on **Salomon S/Lab Phantasm 2** (`184 / 400 km`), holding clean stride symmetry through the Bois du Bouchet rise.',
+          '',
+          '### Pattern Lab & Readiness Context',
+          '1. Your 7-day `ln(rMSSD)` sits safely above the SWC floor with **EWMA ACWR ~1.06** (`sweet_spot`), confirming the cruise reps were absorbed cleanly.',
+          '2. Compared against your [Run: i900102] Montenvers ridge climb (`542 m` vert), keeping the prior 48h free of heavy lower-body strength preserved your sub-threshold economy.',
+          '',
+          '### Recommendation',
+          'Keep today strictly aerobic (`≤151 bpm` Z2 cap on **Asics Superblast 2**), then extend tomorrow’s progression to **3x10min @ 4:12–4:20/km** using the staged workout card below.',
+        ].join('\n'),
+        toolTrace: [
+          {
+            name: 'get_run_deep_dive',
+            args: { activityId: 'i900101' },
+            summary: 'Loaded i900101 (11.42 km, 158 bpm avg, 97% compliance, -2.1% decoupling)',
+          },
+          {
+            name: 'get_readiness_and_wellness',
+            args: {},
+            summary: 'GREEN readiness verdict · 7d ln(rMSSD) stable · ACWR sweet spot',
+          },
+          {
+            name: 'get_today_run_forecast',
+            args: { date: today },
+            summary: 'Predicted Flow Index in favorable window with low cardiac strain',
+          },
+          {
+            name: 'propose_workout_action',
+            args: { title: 'Stage Next-Week Threshold Progression' },
+            summary: 'Staged act-demo-1 (Sub-Threshold 3x10min Cruise)',
+            actionId: 'act-demo-1',
+          },
+        ],
+        actionIds: ['act-demo-1'],
+        model: 'snapshot-preview',
+        createdAt: `${today}T07:31:00Z`,
+      },
+    ],
+    'thread-demo-briefing': [
+      {
+        id: 3,
+        threadId: 'thread-demo-briefing',
+        role: 'user',
+        content: 'How did my Montenvers climb and Argentière long run affect my 10K readiness?',
+        toolTrace: [],
+        actionIds: [],
+        model: null,
+        createdAt: `${today}T06:50:00Z`,
+      },
+      {
+        id: 4,
+        threadId: 'thread-demo-briefing',
+        role: 'assistant',
+        content: [
+          '### Aerobic Base & Elevation Balance',
+          '',
+          '- [Run: i900102] (**Montenvers Ridge Trail Climb**, `15.64 km`, `+542 m`) delivered strong muscular endurance at `153 bpm` avg.',
+          '- [Run: i900105] (**Argentière Valley Long Endurance**, `21.35 km`, `+486 m`) anchored your half-marathon durability while staying controlled at `148 bpm`.',
+          '- Meanwhile, [Run: i900103] (`9.24 km` Z2) and [Run: i900106] (`8x400m` track VO2max) keep your 28-day polarization squarely around **80/20**.',
+          '',
+          'With **Annecy 10K Road Championship** 18 days out (`39:50` target / `~54.6 VDOT`), shifting vertical load slightly toward flat valley tempo work will sharpen specific 10K turnover.',
+        ].join('\n'),
+        toolTrace: [
+          {
+            name: 'get_recent_runs',
+            args: { limit: 6 },
+            summary: 'Reviewed 6 recent runs (i900101–i900106) across road & trail',
+          },
+          {
+            name: 'get_pattern_lab_insights',
+            args: { target: 'flow' },
+            summary: 'Evaluated sleep, HRV & cross-training lag drivers',
+          },
+        ],
+        actionIds: [],
+        model: 'snapshot-preview',
+        createdAt: `${today}T06:55:00Z`,
+      },
+    ],
+  };
+
+  return {
+    todayAnchor: today,
+    profile: structuredClone(SNAPSHOT_COACH_PROFILE),
+    memories: structuredClone(state.initialMemories),
+    threads,
+    messagesByThread,
+    actionsById,
+    nextMemoryId: 100,
+    nextMessageId: 100,
+  };
+}
+
+function loadStore(): LocalCoachStore {
+  const state = getSnapshotState();
+  if (typeof window === 'undefined') return buildInitialStore();
+  try {
+    const raw = window.localStorage.getItem(COACH_STORE_KEY);
+    if (!raw) {
+      const fresh = buildInitialStore();
+      saveStore(fresh);
+      return fresh;
+    }
+    const parsed = JSON.parse(raw) as Partial<LocalCoachStore> | null;
+    const isPlainObj = (v: unknown): v is Record<string, unknown> =>
+      Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+    if (
+      !isPlainObj(parsed) ||
+      parsed.todayAnchor !== state.todayIso ||
+      !Array.isArray(parsed.threads) ||
+      !isPlainObj(parsed.profile) ||
+      !isPlainObj(parsed.profile.physiology) ||
+      !isPlainObj(parsed.profile.location) ||
+      typeof parsed.profile.physiology.vdotEstimate !== 'number' ||
+      typeof parsed.profile.physiology.thresholdPaceMps !== 'number' ||
+      !isPlainObj(parsed.actionsById) ||
+      !Array.isArray(parsed.memories) ||
+      !isPlainObj(parsed.messagesByThread) ||
+      typeof parsed.nextMemoryId !== 'number' ||
+      typeof parsed.nextMessageId !== 'number'
+    ) {
+      const fresh = buildInitialStore();
+      saveStore(fresh);
+      return fresh;
+    }
+    return parsed as unknown as LocalCoachStore;
+  } catch {
+    return buildInitialStore();
+  }
+}
+
+function saveStore(store: LocalCoachStore): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(COACH_STORE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+function computeReadiness(): ReadinessSnapshot {
+  const state = getSnapshotState();
+  const well = state.wellness.toSorted((a, b) => a.id.localeCompare(b.id));
+  const latest = well[well.length - 1];
+  const last60 = well.slice(-60);
+  const last7 = well.slice(-7);
+
+  const hrvVals = last60.map((w) => w.hrv).filter((v): v is number => typeof v === 'number' && v > 0);
+  const hrvMean = hrvVals.length ? hrvVals.reduce((s, v) => s + v, 0) / hrvVals.length : 68;
+  const hrvSd =
+    hrvVals.length > 1
+      ? Math.sqrt(hrvVals.reduce((s, v) => s + (v - hrvMean) ** 2, 0) / (hrvVals.length - 1))
+      : 5.2;
+
+  const lnVals = hrvVals.map((v) => Math.log(v));
+  const lnMean60 = lnVals.length ? lnVals.reduce((s, v) => s + v, 0) / lnVals.length : Math.log(68);
+  const lnSd60 =
+    lnVals.length > 1
+      ? Math.sqrt(lnVals.reduce((s, v) => s + (v - lnMean60) ** 2, 0) / (lnVals.length - 1))
+      : 0.08;
+
+  const last7Hrv = last7.map((w) => w.hrv).filter((v): v is number => typeof v === 'number' && v > 0);
+  const last7Ln = last7Hrv.map((v) => Math.log(v));
+  const lnMean7 = last7Ln.length ? last7Ln.reduce((s, v) => s + v, 0) / last7Ln.length : lnMean60;
+  const lnSd7 =
+    last7Ln.length > 1
+      ? Math.sqrt(last7Ln.reduce((s, v) => s + (v - lnMean7) ** 2, 0) / (last7Ln.length - 1))
+      : 0.05;
+  const mean7 = last7Hrv.length ? last7Hrv.reduce((s, v) => s + v, 0) / last7Hrv.length : hrvMean;
+  const sd7 =
+    last7Hrv.length > 1
+      ? Math.sqrt(last7Hrv.reduce((s, v) => s + (v - mean7) ** 2, 0) / (last7Hrv.length - 1))
+      : 4;
+
+  const rhrVals = last60.map((w) => w.restingHR).filter((v): v is number => typeof v === 'number' && v > 0);
+  const rhrMean = rhrVals.length ? rhrVals.reduce((s, v) => s + v, 0) / rhrVals.length : 46;
+  const rhrSd =
+    rhrVals.length > 1
+      ? Math.sqrt(rhrVals.reduce((s, v) => s + (v - rhrMean) ** 2, 0) / (rhrVals.length - 1))
+      : 1.5;
+
+  const sleepVals = last60
+    .map((w) => (typeof w.sleepSecs === 'number' ? w.sleepSecs / 3600 : null))
+    .filter((v): v is number => v !== null);
+  const sortedSleep = sleepVals.toSorted((a, b) => a - b);
+  const median60H = sortedSleep.length ? sortedSleep[Math.floor(sortedSleep.length / 2)] : 7.5;
+  const lastNightH = latest?.sleepSecs ? Number((latest.sleepSecs / 3600).toFixed(2)) : 7.6;
+  const last3Sleep = well
+    .slice(-3)
+    .map((w) => (w.sleepSecs ? w.sleepSecs / 3600 - median60H : 0))
+    .reduce((s, v) => s + v, 0);
+
+  const ctl = latest?.ctl ?? 54;
+  const atl = latest?.atl ?? 56;
+  const tsb = Number((ctl - atl).toFixed(1));
+  const acwr = ctl > 0 ? Number((atl / ctl).toFixed(2)) : 1.04;
+
+  const runActs7d = state.activities.filter((a) => {
+    if (a.type !== 'Run' && a.type !== 'TrailRun') return false;
+    const d = a.start_date_local.slice(0, 10);
+    return d >= last7[0]?.id;
+  });
+  const allActs7d = state.activities.filter((a) => a.start_date_local.slice(0, 10) >= last7[0]?.id);
+  const runLoad7d = Math.round(runActs7d.reduce((s, a) => s + (a.icu_training_load ?? 0), 0));
+  const allLoad7d = Math.round(allActs7d.reduce((s, a) => s + (a.icu_training_load ?? 0), 0));
+
+  const recent48hCross = state.activities
+    .filter((a) => a.type !== 'Run' && a.type !== 'TrailRun')
+    .slice(0, 2)
+    .map((a, idx) => ({
+      id: a.id,
+      date: a.start_date_local.slice(0, 10),
+      type: a.type,
+      name: a.name,
+      hoursAgo: idx === 0 ? 38 : 92,
+      load: Math.round(a.icu_training_load ?? 45),
+    }))
+    .filter((x) => x.hoursAgo <= 48);
+
+  const todayHrv = latest?.hrv ?? 71;
+  const todayRhr = latest?.restingHR ?? 45;
+
+  return {
+    asOfDate: state.todayIso,
+    verdict: acwr > 1.3 ? 'AMBER' : 'GREEN',
+    reasons: [
+      `7-day ln(rMSSD) (${lnMean7.toFixed(2)}) is well inside your smallest worthwhile change band.`,
+      `EWMA ACWR is ${acwr} (sweet spot 0.85–1.25) with CTL ${ctl.toFixed(1)} and TSB ${tsb >= 0 ? '+' : ''}${tsb}.`,
+      `3-night sleep balance is ${last3Sleep >= 0 ? '+' : ''}${last3Sleep.toFixed(1)}h vs ${median60H.toFixed(1)}h baseline.`,
+    ],
+    recommendation:
+      'Autonomic recovery and chronic load support normal training progression; keep easy volume capped at ≤151 bpm.',
+    hrv: {
+      todayMs: todayHrv,
+      mean60Ms: Number(hrvMean.toFixed(1)),
+      sd60Ms: Number(hrvSd.toFixed(1)),
+      lowBoundMs: Number((hrvMean - 0.5 * hrvSd).toFixed(1)),
+      highBoundMs: Number((hrvMean + 0.5 * hrvSd).toFixed(1)),
+      n60: hrvVals.length,
+      legacyLowDaysInLast3: 0,
+      legacyRuleTriggered: false,
+      todayZ: Number(((todayHrv - hrvMean) / Math.max(1, hrvSd)).toFixed(2)),
+      lnMean60: Number(lnMean60.toFixed(3)),
+      lnSd60: Number(lnSd60.toFixed(3)),
+      swcLowLn: Number((lnMean60 - 0.5 * lnSd60).toFixed(3)),
+      swcHighLn: Number((lnMean60 + 0.5 * lnSd60).toFixed(3)),
+      lnMean7: Number(lnMean7.toFixed(3)),
+      lnCv7Pct: Number(((lnSd7 / Math.max(0.1, lnMean7)) * 100).toFixed(1)),
+      rawCv7Pct: Number(((sd7 / Math.max(1, mean7)) * 100).toFixed(1)),
+      lnStatus: 'normal',
+      recent7Days: last7.map((w) => ({
+        date: w.id,
+        hrv: w.hrv ?? null,
+        rhr: w.restingHR ?? null,
+        sleepH: w.sleepSecs ? Number((w.sleepSecs / 3600).toFixed(1)) : null,
+      })),
+    },
+    rhr: {
+      todayBpm: todayRhr,
+      mean60Bpm: Number(rhrMean.toFixed(1)),
+      sd60Bpm: Number(rhrSd.toFixed(1)),
+      todayZ: Number(((todayRhr - rhrMean) / Math.max(0.5, rhrSd)).toFixed(2)),
+    },
+    sleep: {
+      lastNightH,
+      median60H: Number(median60H.toFixed(1)),
+      balance3dH: Number(last3Sleep.toFixed(1)),
+    },
+    load: {
+      ctl: Number(ctl.toFixed(1)),
+      atl: Number(atl.toFixed(1)),
+      tsb,
+      ewmaAcuteRun: Number((atl * 0.92).toFixed(1)),
+      ewmaChronicRun: Number((ctl * 0.94).toFixed(1)),
+      ewmaAcwrRun: acwr,
+      ewmaAcwrStatus: acwr > 1.3 ? 'caution' : acwr < 0.8 ? 'underloaded' : 'sweet_spot',
+      ewmaAcuteAll: Number(atl.toFixed(1)),
+      ewmaChronicAll: Number(ctl.toFixed(1)),
+      ewmaAcwrAll: acwr,
+      monotony7dRun: 1.42,
+      strain7dRun: Math.round(runLoad7d * 1.42),
+      monotony7dAll: 1.54,
+      strain7dAll: Math.round(allLoad7d * 1.54),
+      runLoad7d,
+      allLoad7d,
+    },
+    recentCrossTraining48h: recent48hCross,
+  };
+}
+
+function computeEfficiency(profile: CoachProfile): EfficiencyAndVdotReport {
+  const state = getSnapshotState();
+  const patterns = buildSnapshotPatternAnalysis({
+    cohort: 'all',
+    target: 'flow',
+    adjusted: true,
+    includeCrossTraining: true,
+  });
+
+  const runs = state.activities.filter((a) => a.type === 'Run' || a.type === 'TrailRun');
+  const recent28Runs = runs.slice(0, 12);
+  let easySecs = 0;
+  let greySecs = 0;
+  let hardSecs = 0;
+  for (const r of recent28Runs) {
+    const z = r.icu_hr_zone_times || [];
+    easySecs += (z[0] || 0) + (z[1] || 0);
+    greySecs += z[2] || 0;
+    hardSecs += (z[3] || 0) + (z[4] || 0) + (z[5] || 0) + (z[6] || 0);
+  }
+  const tot = Math.max(1, easySecs + greySecs + hardSecs);
+  const easyPct = Math.round((easySecs / tot) * 100);
+  const greyPct = Math.round((greySecs / tot) * 100);
+  const hardPct = Math.max(0, 100 - easyPct - greyPct);
+
+  const easySamples = runs
+    .filter((r) => (r.average_heartrate ?? 999) <= 152 && r.average_speed && r.average_speed > 1.5)
+    .slice(0, 6)
+    .map((r) => ({
+      activityId: r.id,
+      date: r.start_date_local.slice(0, 10),
+      name: r.name,
+      secsInBand: Math.round((r.moving_time ?? 2400) * 0.72),
+      rawPaceSecKm: Math.round(1000 / r.average_speed!),
+      gapPaceSecKm: r.gap ? Math.round(1000 / r.gap) : null,
+    }));
+
+  const recentMeanSecKm =
+    easySamples.length > 0
+      ? Math.round(easySamples.slice(0, 3).reduce((s, x) => s + x.rawPaceSecKm, 0) / Math.min(3, easySamples.length))
+      : 288;
+
+  return {
+    vdot: {
+      current: profile.physiology.vdotEstimate,
+      source: 'Annecy 10K Tune-Up & Cruise Threshold Calibration',
+      thresholdPaceSecKm: Math.round(1000 / profile.physiology.thresholdPaceMps),
+      predictions: [
+        { distance: '5 km', distanceKm: 5, timeSec: 1172, paceSecKm: 234 },
+        { distance: '10 km', distanceKm: 10, timeSec: 2432, paceSecKm: 243 },
+        { distance: 'Half Marathon', distanceKm: 21.0975, timeSec: 5390, paceSecKm: 255 },
+      ],
+      goalGaps: [
+        {
+          distance: '10 km',
+          targetLabel: '39:50',
+          targetTimeSec: 2390,
+          predictedTimeSec: 2432,
+          deltaSec: 42,
+          targetVdot: 55.6,
+          vdotGap: 1.0,
+        },
+        {
+          distance: 'Half Marathon',
+          targetLabel: '1:28:00',
+          targetTimeSec: 5280,
+          predictedTimeSec: 5390,
+          deltaSec: 110,
+          targetVdot: 55.9,
+          vdotGap: 1.3,
+        },
+      ],
+    },
+    paceAt145: {
+      samples: easySamples,
+      recentMeanSecKm,
+      priorMeanSecKm: recentMeanSecKm + 5,
+      deltaSecKm: -5,
+    },
+    zoneDistribution28d: {
+      totalMinutes: Math.round(tot / 60),
+      easyPct,
+      greyPct,
+      hardPct,
+      polarizedCompliant: easyPct >= 72,
+    },
+    patternLab: {
+      filteredRunCount: patterns.meta.filteredRunCount,
+      recent30dCerZ: 0.24,
+      prior30dCerZ: 0.08,
+      recent30dHrResidualBpm: -1.6,
+      phenotypeCounts: patterns.meta.phenotypeCounts,
+      topDrivers: patterns.impacts.slice(0, 5).map((imp) => ({
+        key: imp.key,
+        label: imp.label,
+        partialRho: imp.partialRho,
+        qValue: imp.qValue,
+        significance: imp.significance,
+        sweetSpotText: imp.sweetSpotText ?? null,
+      })),
+      topFlowRecipe: patterns.rules.find((r) => r.kind === 'flow_recipe')?.conditions.join(' & ') ?? null,
+      topForcedTrap: patterns.rules.find((r) => r.kind === 'forced_trap')?.conditions.join(' & ') ?? null,
+      strengthLagHighlight: 'Heavy lower-body strength shows a measurable -0.3σ stride/flow dip at 24h lag before rebounding by 48–72h.',
+    },
+  };
+}
+
+export function getSnapshotCoachDashboard(): CoachDashboardResponse {
+  const state = getSnapshotState();
+  const store = loadStore();
+  const cfg = loadRuntimeConfig();
+  const readiness = computeReadiness();
+  const efficiency = computeEfficiency(store.profile);
+  const patterns = buildSnapshotPatternAnalysis({
+    cohort: 'all',
+    target: 'flow',
+    adjusted: true,
+    includeCrossTraining: true,
+  });
+
+  const activeProvider: CoachProvider =
+    cfg.coachProvider === 'deepseek' ? 'deepseek' : 'aistudio';
+  const activeModel =
+    activeProvider === 'deepseek' ? cfg.deepseekModel : cfg.geminiModel;
+  const hasGeminiKey = Boolean(cfg.geminiApiKey);
+  const hasDeepseekKey = Boolean(cfg.deepseekApiKey);
+  const configured =
+    activeProvider === 'deepseek' ? hasDeepseekKey : hasGeminiKey;
+
+  const upcomingEvents = state.events
+    .filter((ev) => ev.start_date_local.slice(0, 10) >= state.todayIso)
+    .map((ev) => ({
+      id: ev.id,
+      startDateLocal: ev.start_date_local,
+      category: ev.category,
+      type: ev.type ?? null,
+      name: ev.name ?? null,
+      description: ev.description ?? '',
+      pairedActivityId: ev.paired_activity_id ?? null,
+    }));
+
+  const runs = state.activities.filter((a) => a.type === 'Run' || a.type === 'TrailRun');
+  const latestRunAct = runs[0] || null;
+  const pendingActions = Object.values(store.actionsById).filter((a) => a.status === 'pending');
+
+  return {
+    configured,
+    activeProvider,
+    activeModel,
+    agyInstalled: false,
+    hasGeminiKey,
+    hasDeepseekKey,
+    profile: store.profile,
+    readiness,
+    efficiency,
+    shoes: state.shoes,
+    upcomingEvents,
+    weather: state.weather,
+    memories: store.memories,
+    pendingActions,
+    todayForecast: patterns.todayForecast,
+    latestRun: latestRunAct
+      ? {
+          id: latestRunAct.id,
+          date: latestRunAct.start_date_local.slice(0, 10),
+          name: latestRunAct.name,
+          distanceKm: Number(((latestRunAct.distance ?? 0) / 1000).toFixed(2)),
+          movingMin: Math.round((latestRunAct.moving_time ?? 0) / 60),
+          avgPaceSecKm: latestRunAct.average_speed ? Math.round(1000 / latestRunAct.average_speed) : null,
+          avgHr: latestRunAct.average_heartrate ?? null,
+        }
+      : null,
+  };
+}
+
+export function getSnapshotCoachThreads(): { threads: CoachThread[] } {
+  const store = loadStore();
+  return {
+    threads: store.threads.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+  };
+}
+
+export function createSnapshotCoachThread(title?: string, kind = 'chat'): CoachThread {
+  const store = loadStore();
+  const now = new Date().toISOString();
+  const id = `thread-local-${Date.now()}`;
+  const thread: CoachThread = {
+    id,
+    title: title?.trim() || 'Snapshot Coaching Session',
+    kind,
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.threads.unshift(thread);
+  store.messagesByThread[id] = [];
+  saveStore(store);
+  return thread;
+}
+
+export function deleteSnapshotCoachThread(id: string): { ok: boolean } {
+  const store = loadStore();
+  store.threads = store.threads.filter((t) => t.id !== id);
+  delete store.messagesByThread[id];
+  saveStore(store);
+  return { ok: true };
+}
+
+export function getSnapshotCoachMessages(threadId: string): {
+  messages: CoachMessage[];
+  actions: CoachActionRecord[];
+} {
+  const store = loadStore();
+  const messages = store.messagesByThread[threadId] || [];
+  const actionIds = new Set<string>();
+  for (const m of messages) {
+    for (const aid of m.actionIds || []) actionIds.add(aid);
+  }
+  const actions = Array.from(actionIds)
+    .map((id) => store.actionsById[id])
+    .filter((a): a is CoachActionRecord => Boolean(a));
+  return { messages, actions };
+}
+
+export function addSnapshotCoachMemory(category: string, fact: string): {
+  ok: boolean;
+  memory: CoachMemoryItem;
+} {
+  const store = loadStore();
+  const memory: CoachMemoryItem = {
+    id: store.nextMemoryId++,
+    category: category.trim() || 'finding',
+    fact: fact.trim(),
+    source: 'user',
+    createdAt: new Date().toISOString(),
+  };
+  store.memories.unshift(memory);
+  saveStore(store);
+  return { ok: true, memory };
+}
+
+export function deleteSnapshotCoachMemory(id: number): { ok: boolean } {
+  const store = loadStore();
+  store.memories = store.memories.filter((m) => m.id !== id);
+  saveStore(store);
+  return { ok: true };
+}
+
+export function approveSnapshotCoachAction(id: string): {
+  ok: boolean;
+  action: CoachActionRecord;
+} {
+  const store = loadStore();
+  const existing = store.actionsById[id];
+  if (!existing) throw new Error('Coach action not found in snapshot store.');
+  const updated: CoachActionRecord = {
+    ...existing,
+    status: 'approved',
+    resolvedAt: new Date().toISOString(),
+    result: {
+      mode: 'snapshot',
+      note: 'Simulated in Public Snapshot — connect a live backend to push to Intervals.icu.',
+    },
+  };
+  store.actionsById[id] = updated;
+  saveStore(store);
+  return { ok: true, action: updated };
+}
+
+export function rejectSnapshotCoachAction(id: string): {
+  ok: boolean;
+  action: CoachActionRecord;
+} {
+  const store = loadStore();
+  const existing = store.actionsById[id];
+  if (!existing) throw new Error('Coach action not found in snapshot store.');
+  const updated: CoachActionRecord = {
+    ...existing,
+    status: 'rejected',
+    resolvedAt: new Date().toISOString(),
+  };
+  store.actionsById[id] = updated;
+  saveStore(store);
+  return { ok: true, action: updated };
+}
+
+export function updateSnapshotCoachProfile(patch: Partial<CoachProfile>): {
+  ok: boolean;
+  profile: CoachProfile;
+} {
+  const store = loadStore();
+  store.profile = { ...store.profile, ...patch };
+  saveStore(store);
+  return { ok: true, profile: store.profile };
+}
+
+export function setSnapshotShoeOverride(payload: {
+  activityId?: string;
+  date?: string;
+  shoeKey: string;
+  reason?: string;
+}): { ok: boolean; shoes: ShoeLedgerReport } {
+  const state = getSnapshotState();
+  if (payload.activityId) {
+    state.shoes.activityOverrides[payload.activityId] = {
+      shoeKey: payload.shoeKey,
+      reason: payload.reason || 'Manual override',
+    };
+  }
+  if (payload.date) {
+    state.shoes.dateOverrides[payload.date] = {
+      shoeKey: payload.shoeKey,
+      reason: payload.reason || 'Manual override',
+    };
+  }
+  return { ok: true, shoes: state.shoes };
+}
+
+export async function getSnapshotCoachModels(provider?: CoachProvider): Promise<{
+  provider: CoachProvider;
+  configured: boolean;
+  activeModel: string;
+  models: GeminiModelInfo[];
+}> {
+  const cfg = loadRuntimeConfig();
+  const effective: CoachProvider =
+    provider === 'deepseek' ? 'deepseek' : provider === 'aistudio' ? 'aistudio' : cfg.coachProvider === 'deepseek' ? 'deepseek' : 'aistudio';
+
+  if (effective === 'deepseek') {
+    if (cfg.deepseekApiKey) {
+      try {
+        const res = await fetch('https://api.deepseek.com/v1/models', {
+          headers: { Authorization: `Bearer ${cfg.deepseekApiKey}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { data?: Array<{ id: string }> };
+          const ids = (json.data || []).map((m) => m.id).filter(Boolean);
+          if (ids.length > 0) {
+            return {
+              provider: 'deepseek',
+              configured: true,
+              activeModel: cfg.deepseekModel,
+              models: ids.map((id) => ({
+                id,
+                displayName: id,
+                description: 'Verified DeepSeek API model',
+              })),
+            };
+          }
+        }
+      } catch {
+        // Fall back to curated catalog cleanly
+      }
+    }
+    return {
+      provider: 'deepseek',
+      configured: Boolean(cfg.deepseekApiKey),
+      activeModel: cfg.deepseekModel,
+      models: DEEPSEEK_CATALOG,
+    };
+  }
+
+  if (cfg.geminiApiKey) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cfg.geminiApiKey)}`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (res.ok) {
+        const json = (await res.json()) as {
+          models?: Array<{ name: string; displayName?: string; description?: string; supportedGenerationMethods?: string[] }>;
+        };
+        const liveModels = (json.models || [])
+          .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+          .map((m) => ({
+            id: m.name.replace(/^models\//, ''),
+            displayName: m.displayName || m.name.replace(/^models\//, ''),
+            description: m.description || 'Verified Google AI Studio model',
+          }))
+          .slice(0, 12);
+        if (liveModels.length > 0) {
+          return {
+            provider: 'aistudio',
+            configured: true,
+            activeModel: cfg.geminiModel,
+            models: liveModels,
+          };
+        }
+      }
+    } catch {
+      // Fall back to curated catalog
+    }
+  }
+
+  return {
+    provider: 'aistudio',
+    configured: Boolean(cfg.geminiApiKey),
+    activeModel: cfg.geminiModel,
+    models: GEMINI_CATALOG,
+  };
+}
+
+function buildRoutinePrompt(routine?: CoachRoutineKey, runId?: string): string {
+  switch (routine) {
+    case 'briefing':
+      return 'Give me a concise day-before scientific briefing using readiness, Pattern Lab run forecast, upcoming workouts, weather, and shoe rotation.';
+    case 'debrief':
+      return runId
+        ? `Provide a scientific post-run debrief for run ${runId} (reference it as [Run: ${runId}]) covering pacing, cardiac decoupling, climbs/splits, and recovery impact.`
+        : 'Provide a scientific post-run debrief for my latest run, referencing its [Run: id] chip.';
+    case 'weekly':
+      return 'Review my trailing 7–28 day training load, 80/20 polarization, VDOT progress, and upcoming race readiness.';
+    case 'interference':
+      return 'Audit cross-training and strength/climbing interference based on my Pattern Lab lag drivers and recent 48h sessions.';
+    case 'block3':
+      return 'Draft a next-block progression toward my 10K goal (39:50 target) respecting my HR caps and shoe rotation.';
+    default:
+      return 'Analyze my current running readiness and next session.';
+  }
+}
+
+function buildSnapshotSystemPrompt(dash: CoachDashboardResponse): string {
+  const state = getSnapshotState();
+  const recentRuns = state.activities
+    .filter((a) => a.type === 'Run' || a.type === 'TrailRun')
+    .slice(0, 8)
+    .map(
+      (r) =>
+        `- [Run: ${r.id}] ${r.start_date_local.slice(0, 10)} | ${r.name} | ${((r.distance ?? 0) / 1000).toFixed(2)}km | +${r.total_elevation_gain ?? 0}m | avgHR ${r.average_heartrate ?? '—'} bpm | compliance ${r.compliance ?? '—'}%`
+    )
+    .join('\n');
+
+  const forecastLine = dash.todayForecast
+    ? `Today (${dash.todayForecast.date}): Predicted Flow ${dash.todayForecast.predictedFlowIndex}/100 (80% CI ${dash.todayForecast.flowIndexCI80[0]}–${dash.todayForecast.flowIndexCI80[1]}), suitability=${dash.todayForecast.qualitySessionSuitability}, most likely phenotype=${dash.todayForecast.mostLikelyPhenotype}.`
+    : 'Forecast unavailable.';
+
+  const memoriesLine = dash.memories.map((m) => `- [${m.category}] ${m.fact}`).join('\n');
+  const shoesLine = dash.shoes.shoes
+    .map((s) => `- ${s.name}: ${s.totalKm}/${s.limitKm} km (${s.use})`)
+    .join('\n');
+
+  return [
+    'You are Biegatak Scientific Running Coach operating in read-only browser Public Snapshot mode.',
+    `Athlete: ${dash.profile.athleteName} (${dash.profile.location.name}, VDOT ${dash.efficiency.vdot.current}, LTHR ${dash.profile.physiology.lthr} bpm, Easy HR cap ≤${dash.profile.physiology.easyHrCapBpm} bpm).`,
+    `Readiness (${dash.readiness.asOfDate}): ${dash.readiness.verdict} — HRV ${dash.readiness.hrv.todayMs}ms (60d mean ${dash.readiness.hrv.mean60Ms}ms), RHR ${dash.readiness.rhr.todayBpm}bpm, Sleep ${dash.readiness.sleep.lastNightH}h, ACWR ${dash.readiness.load.ewmaAcwrRun}, CTL ${dash.readiness.load.ctl}, ATL ${dash.readiness.load.atl}.`,
+    forecastLine,
+    `28d Polarization: Easy ${dash.efficiency.zoneDistribution28d.easyPct}% / Grey ${dash.efficiency.zoneDistribution28d.greyPct}% / Hard ${dash.efficiency.zoneDistribution28d.hardPct}%.`,
+    'Recent Runs (always cite runs using exact `[Run: id]` markdown syntax so they become clickable 3D links):',
+    recentRuns,
+    'Shoes:',
+    shoesLine,
+    'Coach Memories:',
+    memoriesLine,
+    'Be concise, quantitative, and practical. Note that live calendar writes require connecting a live backend.',
+  ].join('\n\n');
+}
+
+export async function streamSnapshotCoachChat(
+  payload: {
+    threadId?: string;
+    message?: string;
+    routine?: CoachRoutineKey;
+    runId?: string;
+    model?: string;
+    provider?: CoachProvider;
+  },
+  onEvent: (event: string, data: any) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const cfg = loadRuntimeConfig();
+  const provider: CoachProvider =
+    payload.provider === 'deepseek' || (!payload.provider && cfg.coachProvider === 'deepseek')
+      ? 'deepseek'
+      : 'aistudio';
+
+  const apiKey = provider === 'deepseek' ? cfg.deepseekApiKey : cfg.geminiApiKey;
+  const model =
+    payload.model || (provider === 'deepseek' ? cfg.deepseekModel : cfg.geminiModel);
+
+  if (!apiKey) {
+    onEvent('error', {
+      error: `No ${provider === 'deepseek' ? 'DeepSeek' : 'Google AI Studio'} API key configured. Open Settings to paste a browser-local key or browse the pre-loaded Snapshot threads.`,
+    });
+    return;
+  }
+
+  const userPrompt = payload.message?.trim() || buildRoutinePrompt(payload.routine, payload.runId);
+  const store = loadStore();
+  let threadId = payload.threadId;
+
+  if (!threadId || !store.messagesByThread[threadId]) {
+    const newThread = createSnapshotCoachThread(
+      userPrompt.slice(0, 56) + (userPrompt.length > 56 ? '…' : ''),
+      payload.routine || 'chat'
+    );
+    threadId = newThread.id;
+    onEvent('thread_created', newThread);
+  }
+
+  // Reload store after possible thread creation
+  const currentStore = loadStore();
+  const history = currentStore.messagesByThread[threadId] || [];
+  const nowIso = new Date().toISOString();
+  const userMsg: CoachMessage = {
+    id: currentStore.nextMessageId++,
+    threadId,
+    role: 'user',
+    content: userPrompt,
+    toolTrace: [],
+    actionIds: [],
+    model: null,
+    createdAt: nowIso,
+  };
+  currentStore.messagesByThread[threadId] = [...history, userMsg];
+  const threadMeta = currentStore.threads.find((t) => t.id === threadId);
+  if (threadMeta) threadMeta.updatedAt = nowIso;
+  saveStore(currentStore);
+
+  const dash = getSnapshotCoachDashboard();
+  const snapshotToolTrace: CoachToolTraceItem = {
+    name: 'snapshot_telemetry_context',
+    args: { asOfDate: dash.readiness.asOfDate },
+    summary: `Grounded in snapshot readiness (${dash.readiness.verdict}), Pattern Lab forecast & recent runs`,
+  };
+  onEvent('tool_start', { name: snapshotToolTrace.name });
+  onEvent('tool_done', snapshotToolTrace);
+
+  const systemPrompt = buildSnapshotSystemPrompt(dash);
+  let fullReply = '';
+
+  const timeoutSig = AbortSignal.timeout(45000);
+  const combinedSignal =
+    signal && typeof (AbortSignal as any).any === 'function'
+      ? (AbortSignal as any).any([signal, timeoutSig])
+      : signal || timeoutSig;
+
+  if (provider === 'deepseek') {
+    const apiMessages = [
+      { role: 'system', content: systemPrompt },
+      ...history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+      { role: 'user', content: userPrompt },
+    ];
+    const res = await fetch('https://api.deepseek.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: apiMessages,
+        stream: true,
+        temperature: 0.4,
+      }),
+      signal: combinedSignal,
+    });
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`DeepSeek API error (${res.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (raw === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(raw);
+          const delta = parsed?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta.length > 0) {
+            fullReply += delta;
+            onEvent('delta', { text: delta });
+          }
+        } catch {
+          // ignore partial SSE chunk
+        }
+      }
+    }
+  } else {
+    const contents = [
+      ...history.slice(-8).map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      { role: 'user', parts: [{ text: userPrompt }] },
+    ];
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { temperature: 0.4 },
+      }),
+      signal: combinedSignal,
+    });
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Google AI Studio error (${res.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        try {
+          const parsed = JSON.parse(raw);
+          const parts = parsed?.candidates?.[0]?.content?.parts;
+          if (Array.isArray(parts)) {
+            for (const part of parts) {
+              if (typeof part?.text === 'string' && part.text.length > 0) {
+                fullReply += part.text;
+                onEvent('delta', { text: part.text });
+              }
+            }
+          }
+        } catch {
+          // ignore partial SSE chunk
+        }
+      }
+    }
+  }
+
+  const finalStore = loadStore();
+  const assistantMsg: CoachMessage = {
+    id: finalStore.nextMessageId++,
+    threadId,
+    role: 'assistant',
+    content: fullReply || '(No text returned by model.)',
+    toolTrace: [snapshotToolTrace],
+    actionIds: [],
+    model,
+    createdAt: new Date().toISOString(),
+  };
+  finalStore.messagesByThread[threadId] = [
+    ...(finalStore.messagesByThread[threadId] || []),
+    assistantMsg,
+  ];
+  const tMeta = finalStore.threads.find((t) => t.id === threadId);
+  if (tMeta) tMeta.updatedAt = assistantMsg.createdAt;
+  saveStore(finalStore);
+  onEvent('done', { threadId });
+}

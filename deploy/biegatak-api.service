@@ -1,0 +1,23 @@
+[Unit]
+Description=Biegatak Telemetry & AI Coach API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=biegatak
+Group=biegatak
+WorkingDirectory=/opt/biegatak
+EnvironmentFile=/opt/biegatak/.env
+ExecStart=/usr/bin/node /opt/biegatak/dist-server/server/index.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/biegatak
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
