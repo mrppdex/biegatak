@@ -1,8 +1,11 @@
 /**
  * Physics-simulated 3D superhero wind cape rendered onto a 220x220 HiDPI canvas
  * attached to the MapLibre runner marker. Locked to real-world wind direction
- * (`windDeg`, meteorological blowing-FROM) compensated by live camera bearing & pitch.
+ * (`windDeg`, meteorological blowing-FROM) compensated by live camera bearing & pitch,
+ * and shaded using the headwind/tailwind color scale.
  */
+
+import { sampleWindColorRgb } from './colorScales';
 
 const CANVAS_SIZE = 220;
 const CENTER = CANVAS_SIZE / 2;
@@ -21,7 +24,10 @@ export class WindCapeRenderer {
   private targetSpeedMs = 0;
   private targetGustMs = 0;
   private targetWindToDeg = 90;
+  private targetHeadwindMs = 0;
+  private headwindScaleMs = 4;
   private hasWindData = false;
+  private hasHeadwindData = false;
   private cameraBearing = 0;
   private cameraPitch = 0;
 
@@ -29,6 +35,7 @@ export class WindCapeRenderer {
   private curSpeedMs = 0;
   private curGustMs = 0;
   private curWindToDeg = 90;
+  private curHeadwindMs = 0;
   private phase = 0;
   private lastTimeMs = 0;
 
@@ -57,11 +64,19 @@ export class WindCapeRenderer {
     }
   }
 
-  setWind(windSpeedMs: number | null | undefined, windGustMs: number | null | undefined, windDeg: number | null | undefined) {
+  setWind(
+    windSpeedMs: number | null | undefined,
+    windGustMs: number | null | undefined,
+    windDeg: number | null | undefined,
+    headwindMs?: number | null,
+    headwindScaleMs = 4
+  ) {
     if (windSpeedMs == null || windDeg == null || !Number.isFinite(windSpeedMs) || !Number.isFinite(windDeg)) {
       this.hasWindData = false;
+      this.hasHeadwindData = false;
       this.targetSpeedMs = 0;
       this.targetGustMs = 0;
+      this.targetHeadwindMs = 0;
       if (this.enabled && this.reducedMotion) this.renderFrame(0.016);
       return;
     }
@@ -76,11 +91,23 @@ export class WindCapeRenderer {
     this.targetSpeedMs = Math.max(0, windSpeedMs);
     this.targetGustMs = Math.max(this.targetSpeedMs, windGustMs ?? windSpeedMs);
     this.targetWindToDeg = windTo;
+    this.headwindScaleMs = Math.max(1, headwindScaleMs);
+
+    if (headwindMs != null && Number.isFinite(headwindMs)) {
+      if (!this.hasHeadwindData) {
+        this.curHeadwindMs = headwindMs;
+        this.hasHeadwindData = true;
+      }
+      this.targetHeadwindMs = headwindMs;
+    } else {
+      this.targetHeadwindMs = 0;
+    }
 
     if (this.enabled && this.reducedMotion) {
       this.curSpeedMs = this.targetSpeedMs;
       this.curGustMs = this.targetGustMs;
       this.curWindToDeg = this.targetWindToDeg;
+      this.curHeadwindMs = this.targetHeadwindMs;
       this.renderFrame(0.016);
     }
   }
@@ -127,12 +154,14 @@ export class WindCapeRenderer {
 
     if (!this.enabled || !this.hasWindData) return;
 
-    // Smoothly damp wind speed, gusts, and shortest-arc direction
+    // Smoothly damp wind speed, gusts, headwind/tailwind balance, and shortest-arc direction
     const damp = this.reducedMotion ? 1 : 1 - Math.exp(-dt * 7.5);
     this.curSpeedMs += (this.targetSpeedMs - this.curSpeedMs) * damp;
     this.curGustMs += (this.targetGustMs - this.curGustMs) * damp;
+    this.curHeadwindMs += (this.targetHeadwindMs - this.curHeadwindMs) * damp;
     const degDelta = ((this.targetWindToDeg - this.curWindToDeg + 540) % 360) - 180;
     this.curWindToDeg = ((this.curWindToDeg + degDelta * damp) % 360 + 360) % 360;
+    const [baseR, baseG, baseB] = sampleWindColorRgb(this.curHeadwindMs, this.headwindScaleMs);
 
     // Organic gust turbulence
     const gustHeadroom = Math.max(0, this.curGustMs - this.curSpeedMs);
@@ -269,9 +298,10 @@ export class WindCapeRenderer {
           (1 - uMid) * 0.08;
 
         const crest = Math.max(0, light - 0.78) * 2.2;
-        const red = Math.round(Math.max(92, Math.min(255, 198 * light + crest * 55)));
-        const green = Math.round(Math.max(10, Math.min(125, 24 * light + crest * 78)));
-        const blue = Math.round(Math.max(18, Math.min(105, 36 * light + crest * 52)));
+        const shade = Math.max(0.32, Math.min(1.18, light));
+        const red = Math.round(Math.max(18, Math.min(255, baseR * shade + crest * (255 - baseR) * 0.55)));
+        const green = Math.round(Math.max(18, Math.min(255, baseG * shade + crest * (255 - baseG) * 0.55)));
+        const blue = Math.round(Math.max(22, Math.min(255, baseB * shade + crest * (255 - baseB) * 0.55)));
 
         ctx.beginPath();
         ctx.moveTo(x00, y00);
@@ -288,8 +318,11 @@ export class WindCapeRenderer {
       }
     }
 
-    // 3. Subtle Gold Heroic Trim along outer edges
-    ctx.strokeStyle = 'rgba(245, 176, 65, 0.72)';
+    // 3. Harmonious Highlight Trim along outer edges
+    const trimR = Math.round(baseR + (255 - baseR) * 0.55);
+    const trimG = Math.round(baseG + (255 - baseG) * 0.55);
+    const trimB = Math.round(baseB + (255 - baseB) * 0.55);
+    ctx.strokeStyle = `rgba(${trimR}, ${trimG}, ${trimB}, 0.78)`;
     ctx.lineWidth = 1.25;
     ctx.lineJoin = 'round';
     ctx.beginPath();
@@ -310,7 +343,7 @@ export class WindCapeRenderer {
     ctx.beginPath();
     ctx.moveTo(gridX[0][0], gridY[0][0]);
     ctx.lineTo(gridX[0][ROWS], gridY[0][ROWS]);
-    ctx.strokeStyle = '#f5b041';
+    ctx.strokeStyle = `rgb(${Math.min(255, trimR + 18)}, ${Math.min(255, trimG + 18)}, ${Math.min(255, trimB + 18)})`;
     ctx.lineWidth = 2.6;
     ctx.lineCap = 'round';
     ctx.stroke();

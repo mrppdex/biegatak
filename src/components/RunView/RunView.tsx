@@ -74,11 +74,24 @@ export function RunView({
     return () => ro.disconnect();
   }, [bundle]);
 
+  const seekToIndex = (idx: number) => {
+    const pts = bundle?.points;
+    if (!pts || pts.length === 0) {
+      playTimeRef.current = 0;
+      setActiveIndex(0);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(pts.length - 1, idx));
+    playTimeRef.current = pts[clamped]?.t ?? 0;
+    setActiveIndex(clamped);
+  };
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     setPlaying(false);
+    playTimeRef.current = 0;
     setActiveIndex(0);
     setHighlightRange(null);
     setGhostOffsetSecKm(0);
@@ -109,17 +122,22 @@ export function RunView({
   useEffect(() => {
     if (!playing || !bundle || bundle.points.length < 2) return;
     const pts = bundle.points;
-    playTimeRef.current = pts[activeIndex]?.t ?? 0;
+    const activeT = pts[activeIndex]?.t ?? 0;
+    if (Math.abs(playTimeRef.current - activeT) > 1.5) {
+      playTimeRef.current = activeT;
+    }
     lastFrameRef.current = performance.now();
+    let lastReportedIndex = activeIndex;
 
     let rafId = 0;
     const tick = (now: number) => {
-      const dtSec = ((now - lastFrameRef.current) / 1000) * speed;
+      const dtSec = Math.min(0.1, Math.max(0, (now - lastFrameRef.current) / 1000)) * speed;
       lastFrameRef.current = now;
       playTimeRef.current += dtSec;
 
       const maxT = pts[pts.length - 1].t;
       if (playTimeRef.current >= maxT) {
+        playTimeRef.current = maxT;
         setActiveIndex(pts.length - 1);
         setPlaying(false);
         return;
@@ -133,7 +151,10 @@ export function RunView({
         if (pts[mid].t < playTimeRef.current) lo = mid + 1;
         else hi = mid;
       }
-      setActiveIndex(lo);
+      if (lo !== lastReportedIndex) {
+        lastReportedIndex = lo;
+        setActiveIndex(lo);
+      }
       rafId = requestAnimationFrame(tick);
     };
 
@@ -160,14 +181,14 @@ export function RunView({
         e.preventDefault();
         setPlaying((p) => !p);
       } else if (e.code === 'ArrowRight' && bundle) {
-        setActiveIndex((i) => Math.min(bundle.points.length - 1, i + 10));
+        seekToIndex(activeIndex + 10);
       } else if (e.code === 'ArrowLeft') {
-        setActiveIndex((i) => Math.max(0, i - 10));
+        seekToIndex(activeIndex - 10);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [bundle]);
+  }, [bundle, activeIndex]);
 
   const currentPoint = bundle?.points[activeIndex] ?? null;
 
@@ -230,12 +251,15 @@ export function RunView({
           config={config}
           maptilerKey={maptilerKey}
           activeIndex={activeIndex}
+          playing={playing}
+          playTimeRef={playTimeRef}
+          ghostSchedule={ghostSchedule}
           ghostIndex={ghostIndex}
           cameraMode={cameraMode}
           highlightRange={highlightRange}
           onSelectIndex={(idx) => {
             setPlaying(false);
-            setActiveIndex(idx);
+            seekToIndex(idx);
           }}
         />
       </MapErrorBoundary>
@@ -336,12 +360,12 @@ export function RunView({
         <PlaybackBar
           playing={playing}
           onTogglePlay={() => {
-            if (activeIndex >= bundle.points.length - 1) setActiveIndex(0);
+            if (activeIndex >= bundle.points.length - 1) seekToIndex(0);
             setPlaying((p) => !p);
           }}
           onReset={() => {
             setPlaying(false);
-            setActiveIndex(0);
+            seekToIndex(0);
           }}
           speed={speed}
           onChangeSpeed={setSpeed}
@@ -350,7 +374,7 @@ export function RunView({
           currentPoint={currentPoint}
           onScrub={(idx) => {
             setPlaying(false);
-            setActiveIndex(idx);
+            seekToIndex(idx);
           }}
           cameraMode={cameraMode}
           onChangeCameraMode={setCameraMode}
@@ -386,7 +410,7 @@ export function RunView({
             activeIndex={activeIndex}
             onScrub={(idx) => {
               setPlaying(false);
-              setActiveIndex(idx);
+              seekToIndex(idx);
             }}
             onHighlightRange={setHighlightRange}
           />

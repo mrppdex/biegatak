@@ -56,7 +56,7 @@ export const HR_ZONE_COLORS = [
   '#c026d3', // Z7 Anaerobic
 ];
 
-function lerpRamp(t: number, ramp: ColorStop[]): string {
+function lerpRampRgb(t: number, ramp: ColorStop[]): [number, number, number] {
   const clamped = Math.max(0, Math.min(1, t));
   for (let i = 0; i < ramp.length - 1; i++) {
     const a = ramp[i];
@@ -66,11 +66,25 @@ function lerpRamp(t: number, ramp: ColorStop[]): string {
       const r = Math.round(a.color[0] + (b.color[0] - a.color[0]) * f);
       const g = Math.round(a.color[1] + (b.color[1] - a.color[1]) * f);
       const bl = Math.round(a.color[2] + (b.color[2] - a.color[2]) * f);
-      return `rgb(${r}, ${g}, ${bl})`;
+      return [r, g, bl];
     }
   }
   const last = ramp[ramp.length - 1].color;
-  return `rgb(${last[0]}, ${last[1]}, ${last[2]})`;
+  return [last[0], last[1], last[2]];
+}
+
+function lerpRamp(t: number, ramp: ColorStop[]): string {
+  const [r, g, b] = lerpRampRgb(t, ramp);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+/**
+ * Maps signed headwind (m/s, +headwind / -tailwind) onto WIND_RAMP RGB.
+ */
+export function sampleWindColorRgb(headwindMs: number, maxAbsMs = 4): [number, number, number] {
+  const maxAbs = Math.max(1, maxAbsMs);
+  const t = (headwindMs + maxAbs) / (2 * maxAbs);
+  return lerpRampRgb(t, WIND_RAMP);
 }
 
 export interface ChannelRange {

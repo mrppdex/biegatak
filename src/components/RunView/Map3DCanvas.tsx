@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { Mountain } from 'lucide-react';
 import { createMapStyle } from '../../lib/mapStyle';
 import { computeChannelRange, getPointColor } from '../../lib/colorScales';
 import { formatDuration, formatElevation, formatPaceFromSpeed } from '../../lib/format';
+import { evaluateGhostAtTime, type GhostSchedule } from '../../lib/ghostPacer';
 import { WindCapeRenderer } from '../../lib/windCape';
 import { isWebGLSupported } from '../MapErrorBoundary';
 import type {
@@ -19,6 +20,9 @@ interface Map3DCanvasProps {
   config: ViewConfig;
   maptilerKey?: string;
   activeIndex: number;
+  playing: boolean;
+  playTimeRef: RefObject<number>;
+  ghostSchedule: GhostSchedule | null;
   ghostIndex: number | null;
   cameraMode: CameraMode;
   highlightRange: [number, number] | null;
@@ -53,11 +57,133 @@ function findNearestGpsPoint(points: StreamPoint[], idx: number): StreamPoint | 
   return null;
 }
 
+function lerpNullable(a: number | null | undefined, b: number | null | undefined, f: number): number | null {
+  if (a != null && b != null) return a + (b - a) * f;
+  return a ?? b ?? null;
+}
+
+function lerpAngleDeg(a: number | null | undefined, b: number | null | undefined, f: number): number | null {
+  if (a != null && b != null) {
+    const delta = ((b - a + 540) % 360) - 180;
+    return ((a + delta * f) % 360 + 360) % 360;
+  }
+  return a ?? b ?? null;
+}
+
+interface InterpolatedSample {
+  lng: number;
+  lat: number;
+  index: number;
+  windSpeed: number | null;
+  windGust: number | null;
+  windDeg: number | null;
+  headwind: number | null;
+}
+
+function interpolatePointAtTime(points: StreamPoint[], t: number): InterpolatedSample | null {
+  if (points.length === 0) return null;
+
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (points[mid].t <= t) lo = mid;
+    else hi = mid - 1;
+  }
+
+  let prevIdx = lo;
+  while (prevIdx >= 0 && (points[prevIdx].lat == null || points[prevIdx].lng == null)) {
+    prevIdx--;
+  }
+  if (prevIdx < 0) {
+    const first = findNearestGpsPoint(points, lo);
+    if (!first) return null;
+    return {
+      lng: first.lng!,
+      lat: first.lat!,
+      index: first.i,
+      windSpeed: first.windSpeed ?? null,
+      windGust: first.windGust ?? null,
+      windDeg: first.windDeg ?? null,
+      headwind: first.headwind ?? null,
+    };
+  }
+
+  let nextIdx = prevIdx + 1;
+  while (nextIdx < points.length && (points[nextIdx].lat == null || points[nextIdx].lng == null)) {
+    nextIdx++;
+  }
+
+  const prev = points[prevIdx];
+  const next = nextIdx < points.length ? points[nextIdx] : prev;
+  const span = next.t - prev.t;
+  const f = span > 0 ? Math.max(0, Math.min(1, (t - prev.t) / span)) : 0;
+
+  const windSpeed = lerpNullable(prev.windSpeed, next.windSpeed, f);
+  const windGust = lerpNullable(prev.windGust, next.windGust, f);
+  const windDeg = lerpAngleDeg(prev.windDeg, next.windDeg, f);
+  let headwind = lerpNullable(prev.headwind, next.headwind, f);
+  if (headwind == null && windSpeed != null && windDeg != null && next !== prev) {
+    const windToDeg = (windDeg + 180) % 360;
+    const bearing = computeBearing(prev, next);
+    headwind = -windSpeed * Math.cos(((windToDeg - bearing) * Math.PI) / 180);
+  }
+
+  return {
+    lng: prev.lng! + (next.lng! - prev.lng!) * f,
+    lat: prev.lat! + (next.lat! - prev.lat!) * f,
+    index: f >= 0.5 ? next.i : prev.i,
+    windSpeed,
+    windGust,
+    windDeg,
+    headwind,
+  };
+}
+
+function interpolateGpsAtDistance(points: StreamPoint[], distanceM: number): [number, number] | null {
+  if (points.length === 0) return null;
+
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (points[mid].d <= distanceM) lo = mid;
+    else hi = mid - 1;
+  }
+
+  let prevIdx = lo;
+  while (prevIdx >= 0 && (points[prevIdx].lat == null || points[prevIdx].lng == null)) {
+    prevIdx--;
+  }
+  if (prevIdx < 0) {
+    const first = findNearestGpsPoint(points, lo);
+    return first ? [first.lng!, first.lat!] : null;
+  }
+
+  let nextIdx = prevIdx + 1;
+  while (nextIdx < points.length && (points[nextIdx].lat == null || points[nextIdx].lng == null)) {
+    nextIdx++;
+  }
+
+  const prev = points[prevIdx];
+  const next = nextIdx < points.length ? points[nextIdx] : prev;
+  const span = next.d - prev.d;
+  const f = span > 0 ? Math.max(0, Math.min(1, (distanceM - prev.d) / span)) : 0;
+
+  return [
+    prev.lng! + (next.lng! - prev.lng!) * f,
+    prev.lat! + (next.lat! - prev.lat!) * f,
+  ];
+}
+
 export function Map3DCanvas({
   bundle,
   config,
   maptilerKey,
   activeIndex,
+  playing,
+  playTimeRef,
+  ghostSchedule,
   ghostIndex,
   cameraMode,
   highlightRange,
@@ -79,6 +205,26 @@ export function Map3DCanvas({
     () => computeChannelRange(points, config.pathChannel, config.units),
     [points, config.pathChannel, config.units]
   );
+
+  const windMaxAbs = useMemo(
+    () => computeChannelRange(points, 'wind', config.units).max,
+    [points, config.units]
+  );
+
+  const liveStateRef = useRef({
+    points,
+    cameraMode,
+    overlays: config.overlays,
+    ghostSchedule,
+    windMaxAbs,
+  });
+  liveStateRef.current = {
+    points,
+    cameraMode,
+    overlays: config.overlays,
+    ghostSchedule,
+    windMaxAbs,
+  };
 
   // Build colored route segments GeoJSON (downsampled slightly for smooth 60fps rendering on very long runs)
   const routeSegmentsGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
@@ -499,82 +645,126 @@ export function Map3DCanvas({
     config.overlays.terrain3d,
   ]);
 
-  // Update Runner Marker, Wind Cape, Ghost Marker, and Follow Camera
-  useEffect(() => {
+  const updateMarkersAtTime = (t: number) => {
+    const {
+      points: pts,
+      cameraMode: camMode,
+      overlays,
+      ghostSchedule: gSched,
+      windMaxAbs: wMaxAbs,
+    } = liveStateRef.current;
     const map = mapRef.current;
-    const activePt = findNearestGpsPoint(points, activeIndex);
-    if (activePt && runnerMarkerRef.current) {
-      runnerMarkerRef.current.setLngLat([activePt.lng!, activePt.lat!]);
+    const sample = interpolatePointAtTime(pts, t);
+
+    if (sample && runnerMarkerRef.current) {
+      runnerMarkerRef.current.setLngLat([sample.lng, sample.lat]);
     }
 
     if (capeRendererRef.current) {
-      capeRendererRef.current.setEnabled(config.overlays.windCape);
-      const pt = points[Math.max(0, Math.min(points.length - 1, activeIndex))] || activePt;
-      capeRendererRef.current.setWind(pt?.windSpeed, pt?.windGust, pt?.windDeg);
+      capeRendererRef.current.setEnabled(overlays.windCape);
+      capeRendererRef.current.setWind(
+        sample?.windSpeed,
+        sample?.windGust,
+        sample?.windDeg,
+        sample?.headwind,
+        wMaxAbs
+      );
     }
 
     if (ghostMarkerRef.current) {
       const ghostEl = ghostMarkerRef.current.getElement();
-      if (config.overlays.ghostPacer && ghostIndex !== null) {
-        const gPt = findNearestGpsPoint(points, ghostIndex);
-        if (gPt) {
+      if (overlays.ghostPacer && gSched) {
+        const gEval = evaluateGhostAtTime(gSched, pts, t);
+        const gCoord = gEval ? interpolateGpsAtDistance(pts, gEval.distanceM) : null;
+        if (gCoord) {
           ghostEl.style.display = 'block';
-          ghostMarkerRef.current.setLngLat([gPt.lng!, gPt.lat!]);
+          ghostMarkerRef.current.setLngLat(gCoord);
+        } else {
+          ghostEl.style.display = 'none';
         }
       } else {
         ghostEl.style.display = 'none';
       }
     }
 
-    if (!map || !activePt || cameraMode === 'free') return;
+    if (!map || !sample || camMode === 'free') return;
 
     const now = performance.now();
-    if (now - lastCamUpdateRef.current < 80) return;
+    if (now - lastCamUpdateRef.current < 50) return;
     lastCamUpdateRef.current = now;
 
-    const aheadPt = findNearestGpsPoint(points, Math.min(points.length - 1, activeIndex + 12));
+    const activePt = findNearestGpsPoint(pts, sample.index);
+    const aheadPt = findNearestGpsPoint(pts, Math.min(pts.length - 1, sample.index + 12));
     let targetBearing = smoothBearingRef.current ?? map.getBearing();
-    if (aheadPt && aheadPt !== activePt) {
+    if (activePt && aheadPt && aheadPt !== activePt) {
       const rawBearing = computeBearing(activePt, aheadPt);
       if (smoothBearingRef.current === null) {
         smoothBearingRef.current = rawBearing;
       } else {
         // Shortest angular interpolation
-        let diff = ((rawBearing - smoothBearingRef.current + 540) % 360) - 180;
+        const diff = ((rawBearing - smoothBearingRef.current + 540) % 360) - 180;
         smoothBearingRef.current = (smoothBearingRef.current + diff * 0.14 + 360) % 360;
       }
       targetBearing = smoothBearingRef.current;
     }
 
-    if (cameraMode === 'godseye') {
+    if (camMode === 'godseye') {
       map.easeTo({
-        center: [activePt.lng!, activePt.lat!],
+        center: [sample.lng, sample.lat],
         zoom: 15.2,
         pitch: 58,
         bearing: targetBearing * 0.35 - 15,
-        duration: 180,
-        easing: (t) => t,
+        duration: 140,
+        easing: (u) => u,
       });
-    } else if (cameraMode === 'chase') {
+    } else if (camMode === 'chase') {
       map.easeTo({
-        center: [activePt.lng!, activePt.lat!],
+        center: [sample.lng, sample.lat],
         zoom: 16.7,
         pitch: 70,
         bearing: targetBearing,
-        duration: 180,
-        easing: (t) => t,
+        duration: 140,
+        easing: (u) => u,
       });
-    } else if (cameraMode === 'topdown') {
+    } else if (camMode === 'topdown') {
       map.easeTo({
-        center: [activePt.lng!, activePt.lat!],
+        center: [sample.lng, sample.lat],
         zoom: 15.4,
         pitch: 0,
         bearing: 0,
-        duration: 180,
-        easing: (t) => t,
+        duration: 140,
+        easing: (u) => u,
       });
     }
-  }, [activeIndex, ghostIndex, cameraMode, config.overlays.ghostPacer, config.overlays.windCape, points]);
+  };
+
+  // Continuous 60fps linear-interpolated marker loop while playing
+  useEffect(() => {
+    if (!playing || points.length === 0) return;
+    let rafId = 0;
+    const tick = () => {
+      updateMarkersAtTime(playTimeRef.current);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [playing, points, playTimeRef]);
+
+  // Immediate sync when paused/scrubbed or overlays change
+  useEffect(() => {
+    const t = playing ? playTimeRef.current : (points[activeIndex]?.t ?? 0);
+    updateMarkersAtTime(t);
+  }, [
+    activeIndex,
+    ghostIndex,
+    playing,
+    cameraMode,
+    config.overlays.ghostPacer,
+    config.overlays.windCape,
+    points,
+    ghostSchedule,
+    windMaxAbs,
+  ]);
 
   if (mapError) {
     return (
