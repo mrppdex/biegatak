@@ -47,7 +47,7 @@ export function SettingsDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   const [mode, setMode] = useState<RuntimeMode>(() => loadRuntimeConfig().mode);
-  const [backendUrl, setBackendUrl] = useState(() => loadRuntimeConfig().backendUrl);
+  const [backendUrl, setBackendUrl] = useState(() => getEffectiveBackendUrl());
   const [backendToken, setBackendToken] = useState(() => loadRuntimeConfig().backendToken);
   const [testingConn, setTestingConn] = useState(false);
   const [connStatus, setConnStatus] = useState<{
@@ -626,7 +626,7 @@ export function SettingsDialog({
                   type="url"
                   value={backendUrl}
                   onChange={(e) => setBackendUrl(e.target.value)}
-                  placeholder="https://your-biegatak-api.example"
+                  placeholder="https://www.pawelpiela.com/biegatak-api"
                   style={{ flex: '1 1 220px' }}
                 />
                 <button

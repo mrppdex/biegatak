@@ -324,7 +324,7 @@ export function AuthDialog({
                 type="url"
                 value={backendUrl}
                 onChange={(e) => setBackendUrl(e.target.value)}
-                placeholder="https://api.yourdomain.com or http://localhost:3001"
+                placeholder="https://www.pawelpiela.com/biegatak-api"
                 required
                 style={{ flex: 1 }}
               />

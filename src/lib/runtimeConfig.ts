@@ -54,7 +54,7 @@ export function tryNormalizeBackendUrl(raw: string): string {
 }
 
 export const DEFAULT_BACKEND_URL = tryNormalizeBackendUrl(
-  (import.meta as any).env?.VITE_DEFAULT_BACKEND_URL || ''
+  (import.meta as any).env?.VITE_DEFAULT_BACKEND_URL || 'https://www.pawelpiela.com/biegatak-api'
 );
 
 export function getEffectiveBackendUrl(cfg?: RuntimeConfig): string {
