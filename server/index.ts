@@ -1,8 +1,36 @@
 import 'dotenv/config';
-import crypto from 'node:crypto';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
-import { db, getConfig, setConfig } from './db.js';
+import {
+  closeAllDatabases,
+  db,
+  getConfig,
+  getTenantContext,
+  isAdminContext,
+  runWithTenantContext,
+  setConfig,
+} from './db.js';
+import {
+  AuthError,
+  approveUser,
+  authenticateRequest,
+  changeOwnPassword,
+  createPasswordResetCode,
+  createRateLimiter,
+  deleteUserAndData,
+  hasAdminUser,
+  hasAnyUsers,
+  listAllUsers,
+  loginUser,
+  redeemPasswordReset,
+  registerUser,
+  rejectUser,
+  revokeSession,
+  seedAdminFromEnv,
+  setupInitialAdmin,
+  suspendUser,
+  updateUserPermissions,
+} from './auth.js';
 import {
   getCredentials,
   syncOverview,
@@ -38,6 +66,7 @@ import {
   getCoachThreadMessages,
   getGeminiConfig,
   getPendingCoachActions,
+  getPersonalCoachKeysStatus,
   listAvailableGeminiModels,
   listCoachThreads,
   rejectCoachAction,
@@ -48,6 +77,7 @@ import {
 import { ensureBiegatakMcpPlugin, handleCoachMcpRequest } from './coachMcp.js';
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3001;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const HOST = process.env.HOST || (IS_PROD ? '127.0.0.1' : undefined);
@@ -71,41 +101,230 @@ if (CORS_ORIGIN_MATCHERS.length > 0) {
     cors({
       origin: (origin, cb) => cb(null, !origin || CORS_ORIGIN_MATCHERS.some((m) => m(origin))),
       allowedHeaders: ['Content-Type', 'Authorization'],
-      methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     })
   );
 } else {
-  app.use(cors({ allowedHeaders: ['Content-Type', 'Authorization'] }));
+  app.use(
+    cors({
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    })
+  );
 }
 app.use(express.json());
+
+seedAdminFromEnv();
 
 app.get('/healthz', (_req, res) => {
   res.json({ ok: true });
 });
 
-function tokensMatch(provided: string, expected: string): boolean {
-  const a = crypto.createHash('sha256').update(provided).digest();
-  const b = crypto.createHash('sha256').update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
+function handleAuthError(res: Response, err: unknown, fallback: string): void {
+  if (err instanceof AuthError) {
+    res.status(err.status).json({ error: err.message, code: err.code });
+    return;
+  }
+  res.status(500).json({ error: (err as any)?.message || fallback });
 }
+
+const registerLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 20 });
+const resetLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+
+app.get('/api/auth/bootstrap-status', (_req, res) => {
+  res.json({
+    needsAdminSetup: !hasAdminUser(),
+    requiresSetupToken: Boolean(API_TOKEN),
+    registrationOpen: true,
+    hasUsers: hasAnyUsers(),
+  });
+});
+
+app.post('/api/auth/setup-admin', loginLimiter, (req, res) => {
+  try {
+    const { setupToken, email, displayName, password } = req.body || {};
+    const result = setupInitialAdmin({
+      setupToken,
+      email,
+      displayName,
+      password,
+      apiToken: API_TOKEN,
+      userAgent: req.headers['user-agent'],
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to initialize admin account');
+  }
+});
+
+app.post('/api/auth/register', registerLimiter, (req, res) => {
+  try {
+    const { email, displayName, password } = req.body || {};
+    const result = registerUser({ email, displayName, password });
+    res.status(201).json({
+      ...result,
+      message: 'Registration received. Your account is pending administrator approval.',
+    });
+  } catch (err) {
+    handleAuthError(res, err, 'Registration failed');
+  }
+});
+
+app.post('/api/auth/login', loginLimiter, (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = loginUser({
+      email,
+      password,
+      userAgent: req.headers['user-agent'],
+    });
+    res.json(result);
+  } catch (err) {
+    handleAuthError(res, err, 'Sign in failed');
+  }
+});
+
+app.post('/api/auth/reset-password', resetLimiter, (req, res) => {
+  try {
+    const { email, code, newPassword } = req.body || {};
+    redeemPasswordReset({ email, code, newPassword });
+    res.json({ ok: true, message: 'Password updated. You can now sign in with your new password.' });
+  } catch (err) {
+    handleAuthError(res, err, 'Password reset failed');
+  }
+});
 
 app.use('/api', (req, res, next) => {
   if (req.method === 'OPTIONS') {
     next();
     return;
   }
-  if (!API_TOKEN) {
-    next();
-    return;
-  }
-  const auth = req.headers.authorization || '';
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  const provided = match?.[1]?.trim() || '';
-  if (!provided || !tokensMatch(provided, API_TOKEN)) {
+  const ctx = authenticateRequest(req, API_TOKEN, IS_PROD);
+  if (!ctx) {
     res.status(401).json({ error: 'Unauthorized: invalid or missing API token' });
     return;
   }
+  runWithTenantContext(ctx, () => next());
+});
+
+function requireAdmin(_req: Request, res: Response, next: NextFunction): void {
+  const ctx = getTenantContext();
+  if (!ctx || !isAdminContext() || ctx.role !== 'admin') {
+    res.status(403).json({ error: 'Forbidden: administrator access required', code: 'FORBIDDEN' });
+    return;
+  }
   next();
+}
+
+app.get('/api/auth/me', (_req, res) => {
+  const ctx = getTenantContext();
+  if (!ctx) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  res.json({
+    user: {
+      id: ctx.userId,
+      email: ctx.email,
+      displayName: ctx.displayName,
+      role: ctx.role,
+      status: ctx.status,
+      allowSharedAiKeys: ctx.allowSharedAiKeys,
+      authMethod: ctx.authMethod,
+    },
+  });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  const ctx = getTenantContext();
+  if (ctx?.sessionId) {
+    revokeSession(ctx.sessionId);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', (req, res) => {
+  try {
+    const ctx = getTenantContext();
+    if (!ctx || ctx.authMethod !== 'session') {
+      throw new AuthError(400, 'SESSION_REQUIRED', 'Password change requires a signed-in user session.');
+    }
+    const { currentPassword, newPassword } = req.body || {};
+    changeOwnPassword(ctx.userId, String(currentPassword || ''), String(newPassword || ''), ctx.sessionId);
+    res.json({ ok: true });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to update password');
+  }
+});
+
+// ============================================================================
+// Admin User Approval & Management Panel
+// ============================================================================
+
+app.get('/api/admin/users', requireAdmin, (_req, res) => {
+  res.json({ users: listAllUsers() });
+});
+
+app.post('/api/admin/users/:id/approve', requireAdmin, (req, res) => {
+  try {
+    const user = approveUser(String(req.params.id));
+    res.json({ ok: true, user });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to approve user');
+  }
+});
+
+app.post('/api/admin/users/:id/reject', requireAdmin, (req, res) => {
+  try {
+    const actor = getTenantContext()!;
+    const user = rejectUser(String(req.params.id), actor.userId);
+    res.json({ ok: true, user });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to reject user');
+  }
+});
+
+app.post('/api/admin/users/:id/suspend', requireAdmin, (req, res) => {
+  try {
+    const actor = getTenantContext()!;
+    const user = suspendUser(String(req.params.id), actor.userId);
+    res.json({ ok: true, user });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to suspend user');
+  }
+});
+
+app.patch('/api/admin/users/:id', requireAdmin, (req, res) => {
+  try {
+    const actor = getTenantContext()!;
+    const { allowSharedAiKeys } = req.body || {};
+    const user = updateUserPermissions(String(req.params.id), actor.userId, {
+      allowSharedAiKeys: typeof allowSharedAiKeys === 'boolean' ? allowSharedAiKeys : undefined,
+    });
+    res.json({ ok: true, user });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to update user');
+  }
+});
+
+app.post('/api/admin/users/:id/reset-code', requireAdmin, (req, res) => {
+  try {
+    const result = createPasswordResetCode(String(req.params.id));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to generate reset code');
+  }
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+  try {
+    const actor = getTenantContext()!;
+    deleteUserAndData(String(req.params.id), actor.userId);
+    res.json({ ok: true });
+  } catch (err) {
+    handleAuthError(res, err, 'Failed to delete user');
+  }
 });
 
 const RUNNING_TYPES = new Set(['Run', 'TrailRun', 'VirtualRun', 'Track']);
@@ -130,6 +349,8 @@ app.get('/api/status', (_req, res) => {
   ).c;
 
   const coachCfg = getCoachRuntimeConfig();
+  const personalKeys = getPersonalCoachKeysStatus();
+  const ctx = getTenantContext();
 
   res.json({
     configured: Boolean(athleteId && apiKey),
@@ -142,6 +363,20 @@ app.get('/api/status', (_req, res) => {
     geminiModel: coachCfg.geminiModel,
     hasDeepseekKey: Boolean(coachCfg.deepseekApiKey),
     deepseekModel: coachCfg.deepseekModel,
+    hasPersonalGeminiKey: personalKeys.hasPersonalGeminiKey,
+    hasPersonalDeepseekKey: personalKeys.hasPersonalDeepseekKey,
+    allowSharedAiKeys: personalKeys.canUseSharedAiKeys,
+    user: ctx
+      ? {
+          id: ctx.userId,
+          email: ctx.email,
+          displayName: ctx.displayName,
+          role: ctx.role,
+          status: ctx.status,
+          allowSharedAiKeys: ctx.allowSharedAiKeys,
+          authMethod: ctx.authMethod,
+        }
+      : null,
     lastSyncAt: getConfig('last_sync_at'),
     maptilerKey: getConfig('maptiler_key') || '',
     mapboxKey: getConfig('mapbox_key') || '',
@@ -191,10 +426,10 @@ app.post('/api/config', (req, res) => {
   if (typeof deepseekModel === 'string' && deepseekModel.trim()) {
     setConfig('deepseek_model', deepseekModel.trim());
   }
-  if (coachProvider === 'agy' || coachProvider === 'aistudio' || coachProvider === 'deepseek') {
+  if (coachProvider === 'aistudio' || coachProvider === 'deepseek' || (coachProvider === 'agy' && isAdminContext())) {
     setConfig('coach_provider', coachProvider);
   }
-  if (typeof agyModel === 'string' && agyModel.trim()) {
+  if (typeof agyModel === 'string' && agyModel.trim() && isAdminContext()) {
     setConfig('agy_model', agyModel.trim());
   }
   res.json({ ok: true });
@@ -426,7 +661,7 @@ app.get('/api/activities/:id', async (req, res) => {
 // Scientific Running Coach (Gemini API + Local Telemetry & Pattern Lab)
 // ============================================================================
 
-app.all('/api/coach/mcp', handleCoachMcpRequest);
+app.all('/api/coach/mcp', requireAdmin, handleCoachMcpRequest);
 
 app.get('/api/coach/models', async (req, res) => {
   try {
@@ -697,21 +932,13 @@ const server = HOST
 function shutdown(signal: string) {
   console.log(`Received ${signal}, shutting down Biegatak API server...`);
   const forceTimer = setTimeout(() => {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
+    closeAllDatabases();
     process.exit(0);
   }, 10000);
   forceTimer.unref();
 
   server.close(() => {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
+    closeAllDatabases();
     process.exit(0);
   });
 }

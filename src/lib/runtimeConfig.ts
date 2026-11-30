@@ -53,6 +53,15 @@ export function tryNormalizeBackendUrl(raw: string): string {
   }
 }
 
+export const DEFAULT_BACKEND_URL = tryNormalizeBackendUrl(
+  (import.meta as any).env?.VITE_DEFAULT_BACKEND_URL || ''
+);
+
+export function getEffectiveBackendUrl(cfg?: RuntimeConfig): string {
+  const c = cfg ?? loadRuntimeConfig();
+  return c.backendUrl || DEFAULT_BACKEND_URL;
+}
+
 export function isLoopbackOrLocalHost(hostname: string): 'loopback' | 'local' | null {
   const h = hostname.toLowerCase();
   if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h.endsWith('.localhost')) {
@@ -106,7 +115,11 @@ export function loadRuntimeConfig(): RuntimeConfig {
     if (!raw) return { ...DEFAULT_RUNTIME_CONFIG };
     const parsed = JSON.parse(raw) as Partial<RuntimeConfig>;
     const mode: RuntimeMode = parsed.mode === 'live' ? 'live' : 'snapshot';
-    const backendUrl = typeof parsed.backendUrl === 'string' ? tryNormalizeBackendUrl(parsed.backendUrl) : '';
+    const backendUrl =
+      typeof parsed.backendUrl === 'string' && parsed.backendUrl.trim()
+        ? tryNormalizeBackendUrl(parsed.backendUrl)
+        : '';
+    const effectiveBackend = backendUrl || DEFAULT_BACKEND_URL;
     const coachProvider: CoachProvider =
       parsed.coachProvider === 'deepseek'
         ? 'deepseek'
@@ -115,8 +128,8 @@ export function loadRuntimeConfig(): RuntimeConfig {
         : 'aistudio';
 
     return {
-      mode: mode === 'live' && backendUrl ? 'live' : 'snapshot',
-      backendUrl,
+      mode: mode === 'live' && effectiveBackend ? 'live' : 'snapshot',
+      backendUrl: backendUrl || (mode === 'live' ? DEFAULT_BACKEND_URL : ''),
       backendToken: typeof parsed.backendToken === 'string' ? parsed.backendToken.trim() : '',
       maptilerKey: typeof parsed.maptilerKey === 'string' ? parsed.maptilerKey.trim() : '',
       coachProvider,
@@ -144,10 +157,11 @@ export function saveRuntimeConfig(patch: Partial<RuntimeConfig>): RuntimeConfig 
         ? normalizeBackendUrl(patch.backendUrl)
         : ''
       : current.backendUrl;
+  const effectiveBackend = nextBackend || DEFAULT_BACKEND_URL;
 
   const nextMode: RuntimeMode =
     (patch.mode ?? current.mode) === 'live'
-      ? nextBackend
+      ? effectiveBackend
         ? 'live'
         : (() => {
             throw new Error('Enter a valid Live Backend URL before enabling Live Mode.');
@@ -188,6 +202,20 @@ export function resetToSnapshotMode(): RuntimeConfig {
   const next: RuntimeConfig = {
     ...current,
     mode: 'snapshot',
+    coachProvider: current.coachProvider === 'agy' ? 'aistudio' : current.coachProvider,
+  };
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(RUNTIME_CONFIG_KEY, JSON.stringify(next));
+  }
+  return next;
+}
+
+export function clearBackendSession(): RuntimeConfig {
+  const current = loadRuntimeConfig();
+  const next: RuntimeConfig = {
+    ...current,
+    mode: 'snapshot',
+    backendToken: '',
     coachProvider: current.coachProvider === 'agy' ? 'aistudio' : current.coachProvider,
   };
   if (typeof window !== 'undefined') {

@@ -17,7 +17,17 @@ import type {
   GeminiModelInfo,
   ShoeLedgerReport,
 } from '../types/coach';
+import type {
+  AdminUserRecord,
+  AuthMeResponse,
+  AuthUser,
+  BootstrapStatusResponse,
+  LoginResponse,
+  RegisterResponse,
+  ResetCodeResponse,
+} from '../types/auth';
 import {
+  getEffectiveBackendUrl,
   getTargetAddressSpace,
   loadRuntimeConfig,
   normalizeBackendUrl,
@@ -25,6 +35,16 @@ import {
   saveRuntimeConfig,
 } from './runtimeConfig';
 import { snapshotApi } from '../data/snapshotApi';
+
+export class LiveApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
 type LnaRequestInit = RequestInit & {
   targetAddressSpace?: 'local' | 'loopback' | 'public';
@@ -49,11 +69,11 @@ function getLiveBaseUrl(explicitUrl?: string): string {
     if (!normalized) throw new Error('Enter a valid Live Backend URL first.');
     return normalized;
   }
-  const cfg = loadRuntimeConfig();
-  if (!cfg.backendUrl) {
+  const effective = getEffectiveBackendUrl();
+  if (!effective) {
     throw new Error('Live Backend URL is empty. Configure a URL in Settings or switch to Public Snapshot.');
   }
-  return normalizeBackendUrl(cfg.backendUrl);
+  return normalizeBackendUrl(effective);
 }
 
 async function prepareLnaFetchInit(
@@ -154,22 +174,27 @@ async function liveJsonFetch<T>(
   }
 
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new Error(
-        `Unauthorized (401) from ${fullUrl}. Check the Backend Access Token in Settings.`
-      );
-    }
     const bodyText = await res.text().catch(() => '');
     if (bodyText.trimStart().startsWith('<')) {
-      throw new Error(`HTTP ${res.status} (HTML error page) from ${fullUrl}.`);
+      throw new LiveApiError(`HTTP ${res.status} (HTML error page) from ${fullUrl}.`, res.status);
     }
+    let parsed: { error?: string; code?: string } | null = null;
     try {
-      const parsed = JSON.parse(bodyText) as { error?: string };
-      throw new Error(parsed.error || `HTTP ${res.status} from ${fullUrl}`);
-    } catch (parseErr) {
-      if (parseErr instanceof Error && parseErr.message.startsWith('HTTP ')) throw parseErr;
-      throw new Error(`HTTP ${res.status} (${res.statusText || 'Error'}) from ${fullUrl}`);
+      parsed = JSON.parse(bodyText) as { error?: string; code?: string };
+    } catch {
+      parsed = null;
     }
+    if (parsed?.error) {
+      throw new LiveApiError(parsed.error, res.status, parsed.code);
+    }
+    if (res.status === 401) {
+      throw new LiveApiError(
+        `Unauthorized (401) from ${fullUrl}. Sign in or check your access token in Settings.`,
+        401,
+        'UNAUTHORIZED'
+      );
+    }
+    throw new LiveApiError(`HTTP ${res.status} (${res.statusText || 'Error'}) from ${fullUrl}`, res.status);
   }
 
   const text = await res.text();
@@ -185,7 +210,7 @@ async function liveJsonFetch<T>(
 
 function isLiveMode(): boolean {
   const cfg = loadRuntimeConfig();
-  return cfg.mode === 'live' && Boolean(cfg.backendUrl);
+  return cfg.mode === 'live' && Boolean(getEffectiveBackendUrl(cfg));
 }
 
 export async function testLiveBackendConnection(rawUrl: string, rawToken?: string): Promise<{
@@ -202,6 +227,10 @@ export async function testLiveBackendConnection(rawUrl: string, rawToken?: strin
     geminiModel: string;
     hasDeepseekKey: boolean;
     deepseekModel: string;
+    hasPersonalGeminiKey?: boolean;
+    hasPersonalDeepseekKey?: boolean;
+    allowSharedAiKeys?: boolean;
+    user?: AuthUser | null;
     lastSyncAt: string | null;
     maptilerKey: string;
     mapboxKey: string;
@@ -244,6 +273,10 @@ export const api = {
           geminiModel: string;
           hasDeepseekKey: boolean;
           deepseekModel: string;
+          hasPersonalGeminiKey?: boolean;
+          hasPersonalDeepseekKey?: boolean;
+          allowSharedAiKeys?: boolean;
+          user?: AuthUser | null;
           lastSyncAt: string | null;
           maptilerKey: string;
           mapboxKey: string;
@@ -566,4 +599,102 @@ export const api = {
     isLiveMode()
       ? liveJsonFetch<{ ok: boolean }>(`/api/coach/memories/${id}`, { method: 'DELETE' })
       : snapshotApi.deleteCoachMemory(id),
+
+  // Auth & Admin endpoints
+  getAuthBootstrapStatus: (explicitBaseUrl?: string) =>
+    liveJsonFetch<BootstrapStatusResponse>(
+      '/api/auth/bootstrap-status',
+      undefined,
+      { explicitBaseUrl: explicitBaseUrl ?? getEffectiveBackendUrl(), explicitToken: '' }
+    ),
+
+  setupAdmin: (
+    payload: { setupToken?: string; email: string; displayName?: string; password: string },
+    explicitBaseUrl?: string
+  ) =>
+    liveJsonFetch<LoginResponse>(
+      '/api/auth/setup-admin',
+      { method: 'POST', body: JSON.stringify(payload) },
+      { explicitBaseUrl: explicitBaseUrl ?? getEffectiveBackendUrl(), explicitToken: '' }
+    ),
+
+  register: (
+    payload: { email: string; displayName: string; password: string },
+    explicitBaseUrl?: string
+  ) =>
+    liveJsonFetch<RegisterResponse>(
+      '/api/auth/register',
+      { method: 'POST', body: JSON.stringify(payload) },
+      { explicitBaseUrl: explicitBaseUrl ?? getEffectiveBackendUrl(), explicitToken: '' }
+    ),
+
+  login: (payload: { email: string; password: string }, explicitBaseUrl?: string) =>
+    liveJsonFetch<LoginResponse>(
+      '/api/auth/login',
+      { method: 'POST', body: JSON.stringify(payload) },
+      { explicitBaseUrl: explicitBaseUrl ?? getEffectiveBackendUrl(), explicitToken: '' }
+    ),
+
+  resetPassword: (
+    payload: { email: string; code: string; newPassword: string },
+    explicitBaseUrl?: string
+  ) =>
+    liveJsonFetch<{ ok: boolean; message: string }>(
+      '/api/auth/reset-password',
+      { method: 'POST', body: JSON.stringify(payload) },
+      { explicitBaseUrl: explicitBaseUrl ?? getEffectiveBackendUrl(), explicitToken: '' }
+    ),
+
+  getAuthMe: async (): Promise<AuthMeResponse | null> =>
+    isLiveMode() ? liveJsonFetch<AuthMeResponse>('/api/auth/me') : null,
+
+  logout: async () =>
+    isLiveMode()
+      ? liveJsonFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' })
+      : { ok: true },
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    liveJsonFetch<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  adminListUsers: () =>
+    liveJsonFetch<{ users: AdminUserRecord[] }>('/api/admin/users'),
+
+  adminApproveUser: (id: string) =>
+    liveJsonFetch<{ ok: boolean; user: AdminUserRecord }>(
+      `/api/admin/users/${encodeURIComponent(id)}/approve`,
+      { method: 'POST' }
+    ),
+
+  adminRejectUser: (id: string) =>
+    liveJsonFetch<{ ok: boolean; user: AdminUserRecord }>(
+      `/api/admin/users/${encodeURIComponent(id)}/reject`,
+      { method: 'POST' }
+    ),
+
+  adminSuspendUser: (id: string) =>
+    liveJsonFetch<{ ok: boolean; user: AdminUserRecord }>(
+      `/api/admin/users/${encodeURIComponent(id)}/suspend`,
+      { method: 'POST' }
+    ),
+
+  adminUpdateUser: (id: string, patch: { allowSharedAiKeys?: boolean }) =>
+    liveJsonFetch<{ ok: boolean; user: AdminUserRecord }>(
+      `/api/admin/users/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    ),
+
+  adminGenerateResetCode: (id: string) =>
+    liveJsonFetch<ResetCodeResponse>(
+      `/api/admin/users/${encodeURIComponent(id)}/reset-code`,
+      { method: 'POST' }
+    ),
+
+  adminDeleteUser: (id: string) =>
+    liveJsonFetch<{ ok: boolean }>(
+      `/api/admin/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
 };

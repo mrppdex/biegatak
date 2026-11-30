@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api, testLiveBackendConnection } from '../lib/api';
 import {
+  getEffectiveBackendUrl,
   loadRuntimeConfig,
   resetToSnapshotMode,
   saveRuntimeConfig,
@@ -20,6 +21,7 @@ import {
 } from '../lib/runtimeConfig';
 import type { UnitSystem } from '../types/intervals';
 import type { CoachProvider, GeminiModelInfo } from '../types/coach';
+import type { AuthUser } from '../types/auth';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -27,6 +29,9 @@ interface SettingsDialogProps {
   units: UnitSystem;
   onChangeUnits: (u: UnitSystem) => void;
   onConfigSaved: () => void;
+  currentUser?: AuthUser | null;
+  onOpenAuth?: () => void;
+  onSignOut?: () => void;
 }
 
 export function SettingsDialog({
@@ -35,6 +40,9 @@ export function SettingsDialog({
   units,
   onChangeUnits,
   onConfigSaved,
+  currentUser,
+  onOpenAuth,
+  onSignOut,
 }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -71,6 +79,12 @@ export function SettingsDialog({
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [allowSharedAiKeys, setAllowSharedAiKeys] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [changingPw, setChangingPw] = useState(false);
+  const [pwMessage, setPwMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -80,16 +94,21 @@ export function SettingsDialog({
       if (!dialog.open) dialog.showModal();
       const cfg = loadRuntimeConfig();
       setMode(cfg.mode);
-      setBackendUrl(cfg.backendUrl);
+      setBackendUrl(cfg.backendUrl || getEffectiveBackendUrl(cfg));
       setBackendToken(cfg.backendToken);
       setMessage(null);
       setConnStatus(null);
+      setShowChangePassword(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setPwMessage(null);
 
       api
         .getStatus()
         .then((s) => {
           setAthleteId(s.athleteId || '');
           setHasApiKey(s.hasApiKey);
+          setAllowSharedAiKeys(Boolean(s.allowSharedAiKeys));
           const nextProvider =
             s.coachProvider === 'agy' && !(cfg.mode === 'live' && s.agyInstalled)
               ? 'aistudio'
@@ -334,6 +353,21 @@ export function SettingsDialog({
     }
   };
 
+  const handleChangePassword = async () => {
+    setPwMessage(null);
+    setChangingPw(true);
+    try {
+      await api.changePassword(currentPassword, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setPwMessage({ kind: 'ok', text: 'Password updated successfully.' });
+    } catch (err: any) {
+      setPwMessage({ kind: 'error', text: err?.message || 'Failed to update password.' });
+    } finally {
+      setChangingPw(false);
+    }
+  };
+
   const showAgyOption = mode === 'live' && agyInstalled;
 
   return (
@@ -395,6 +429,10 @@ export function SettingsDialog({
               aria-pressed={mode === 'live'}
               onClick={() => {
                 setMode('live');
+                if (!backendUrl.trim()) {
+                  const eff = getEffectiveBackendUrl();
+                  if (eff) setBackendUrl(eff);
+                }
                 setConnStatus(null);
               }}
             >
@@ -472,6 +510,114 @@ export function SettingsDialog({
               border: '1px solid var(--border-subtle)',
             }}
           >
+            {currentUser && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.5rem',
+                  paddingBottom: '0.65rem',
+                  borderBottom: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600 }}>
+                      Signed in as {currentUser.displayName} ({currentUser.role})
+                    </div>
+                    <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {currentUser.email}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.45rem' }}>
+                    {currentUser.authMethod === 'session' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 28, padding: '0 0.6rem', fontSize: '0.72rem' }}
+                        onClick={() => setShowChangePassword((v) => !v)}
+                      >
+                        Change Password
+                      </button>
+                    )}
+                    {onSignOut && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 28, padding: '0 0.6rem', fontSize: '0.72rem' }}
+                        onClick={() => {
+                          dialogRef.current?.close();
+                          onSignOut();
+                        }}
+                      >
+                        Sign Out
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {showChangePassword && currentUser.authMethod === 'session' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', paddingTop: '0.35rem' }}>
+                    <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <input
+                        type="password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        placeholder="Current password"
+                        autoComplete="current-password"
+                        style={{ flex: '1 1 160px' }}
+                      />
+                      <input
+                        type="password"
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="New password (min 8 chars)"
+                        autoComplete="new-password"
+                        style={{ flex: '1 1 180px' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={changingPw || !currentPassword || newPassword.length < 8}
+                        onClick={handleChangePassword}
+                      >
+                        {changingPw ? 'Saving…' : 'Update'}
+                      </button>
+                    </div>
+                    {pwMessage && (
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: '0.72rem',
+                          color: pwMessage.kind === 'error' ? 'var(--accent-crimson)' : 'var(--accent-mint)',
+                        }}
+                      >
+                        {pwMessage.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!currentUser && onOpenAuth && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                  Have an invited account? Sign in with your email and password.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 28, padding: '0 0.7rem', fontSize: '0.74rem' }}
+                  onClick={() => {
+                    dialogRef.current?.close();
+                    onOpenAuth();
+                  }}
+                >
+                  Sign In / Register
+                </button>
+              </div>
+            )}
             <div className="form-field">
               <label htmlFor="cfg-backend-url">Live Biegatak Backend URL</label>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -689,7 +835,9 @@ export function SettingsDialog({
                   <Sparkles size={15} color={hasDeepseekKey ? 'var(--accent-mint)' : 'var(--accent-cobalt)'} />
                   <span>
                     {hasDeepseekKey
-                      ? `DeepSeek API connected (${deepseekModel})`
+                      ? mode === 'live' && allowSharedAiKeys
+                        ? `DeepSeek API connected (${deepseekModel} · shared server key enabled)`
+                        : `DeepSeek API connected (${deepseekModel})`
                       : 'Optional: paste a DeepSeek API Key for live browser chat'}
                   </span>
                 </div>
@@ -740,7 +888,9 @@ export function SettingsDialog({
                   <Sparkles size={15} color={hasGeminiKey ? 'var(--accent-mint)' : 'var(--accent-cobalt)'} />
                   <span>
                     {hasGeminiKey
-                      ? `Gemini AI Studio connected (${geminiModel})`
+                      ? mode === 'live' && allowSharedAiKeys
+                        ? `Gemini AI Studio connected (${geminiModel} · shared server key enabled)`
+                        : `Gemini AI Studio connected (${geminiModel})`
                       : 'Optional: paste a Gemini API Key for live browser chat'}
                   </span>
                 </div>

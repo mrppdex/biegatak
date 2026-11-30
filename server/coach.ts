@@ -11,7 +11,7 @@ import {
   type FunctionDeclaration,
   type Part,
 } from '@google/genai';
-import { db, getConfig } from './db.js';
+import { canUseSharedAiKeys, db, getConfig, isAdminContext } from './db.js';
 import { popActiveCoachTurn, pushActiveCoachTurn } from './coachMcp.js';
 import {
   deletePlannedEvent,
@@ -195,14 +195,16 @@ function cleanAgyEnv(): NodeJS.ProcessEnv {
 }
 
 export function getGeminiConfig(): { apiKey: string; model: string } {
-  const apiKey = getConfig('gemini_api_key') || process.env.GEMINI_API_KEY || '';
+  const shared = canUseSharedAiKeys();
+  const apiKey = getConfig('gemini_api_key') || (shared ? process.env.GEMINI_API_KEY || '' : '');
   const model =
     getConfig('gemini_model') || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   return { apiKey, model };
 }
 
 export function getDeepseekConfig(): { apiKey: string; model: string; baseUrl: string } {
-  const apiKey = getConfig('deepseek_api_key') || process.env.DEEPSEEK_API_KEY || '';
+  const shared = canUseSharedAiKeys();
+  const apiKey = getConfig('deepseek_api_key') || (shared ? process.env.DEEPSEEK_API_KEY || '' : '');
   const model =
     getConfig('deepseek_model') || process.env.DEEPSEEK_MODEL || 'deepseek-chat';
   const baseUrl = (
@@ -211,6 +213,18 @@ export function getDeepseekConfig(): { apiKey: string; model: string; baseUrl: s
     'https://api.deepseek.com'
   ).replace(/\/+$/, '');
   return { apiKey, model, baseUrl };
+}
+
+export function getPersonalCoachKeysStatus(): {
+  hasPersonalGeminiKey: boolean;
+  hasPersonalDeepseekKey: boolean;
+  canUseSharedAiKeys: boolean;
+} {
+  return {
+    hasPersonalGeminiKey: Boolean(getConfig('gemini_api_key')),
+    hasPersonalDeepseekKey: Boolean(getConfig('deepseek_api_key')),
+    canUseSharedAiKeys: canUseSharedAiKeys(),
+  };
 }
 
 export function getCoachRuntimeConfig(): {
@@ -225,7 +239,7 @@ export function getCoachRuntimeConfig(): {
   activeModel: string;
   configured: boolean;
 } {
-  const agyPath = resolveAgyBinary();
+  const agyPath = isAdminContext() ? resolveAgyBinary() : null;
   const agyInstalled = Boolean(agyPath);
   const { apiKey: geminiApiKey, model: geminiModel } = getGeminiConfig();
   const { apiKey: deepseekApiKey, model: deepseekModel } = getDeepseekConfig();

@@ -5,21 +5,27 @@ import {
   BrainCircuit,
   Compass,
   LayoutDashboard,
+  LogIn,
+  LogOut,
   Menu,
   RefreshCw,
   Settings,
+  Shield,
   SlidersHorizontal,
 } from 'lucide-react';
 import type { AthleteSummary, UnitSystem } from '../types/intervals';
+import type { AuthUser } from '../types/auth';
 
 interface TopBarProps {
   athlete: AthleteSummary | null;
-  activePage: 'command' | 'patterns' | 'coach' | 'run';
+  currentUser: AuthUser | null;
+  activePage: 'command' | 'patterns' | 'coach' | 'run' | 'admin';
   activeRunName?: string | null;
   backLabel?: string;
   onNavigateHome: () => void;
   onNavigatePatterns: () => void;
   onNavigateCoach: () => void;
+  onNavigateAdmin: () => void;
   onBackFromRun?: () => void;
   units: UnitSystem;
   onToggleUnits: () => void;
@@ -29,17 +35,21 @@ interface TopBarProps {
   lastSyncAt: string | null;
   onSync: () => void;
   onOpenSettings: () => void;
+  onOpenAuth: () => void;
+  onSignOut: () => void;
   onOpenLayers?: () => void;
 }
 
 export function TopBar({
   athlete,
+  currentUser,
   activePage,
   activeRunName,
   backLabel = 'Back',
   onNavigateHome,
   onNavigatePatterns,
   onNavigateCoach,
+  onNavigateAdmin,
   onBackFromRun,
   units,
   onToggleUnits,
@@ -49,6 +59,8 @@ export function TopBar({
   lastSyncAt,
   onSync,
   onOpenSettings,
+  onOpenAuth,
+  onSignOut,
   onOpenLayers,
 }: TopBarProps) {
   const headerRef = useRef<HTMLElement>(null);
@@ -165,7 +177,7 @@ export function TopBar({
     });
 
     return () => ro.disconnect();
-  }, [activePage, athlete?.name, measureLayout]);
+  }, [activePage, athlete?.name, currentUser?.id, currentUser?.role, measureLayout]);
 
   // Fallback dismiss handlers when native Popover API is unavailable
   useEffect(() => {
@@ -281,6 +293,19 @@ export function TopBar({
                     <span>Running Coach</span>
                   </button>
                 </li>
+                {currentUser?.role === 'admin' && (
+                  <li>
+                    <button
+                      type="button"
+                      className={`btn site-nav-btn ${activePage === 'admin' ? 'btn-active' : 'btn-ghost'}`}
+                      aria-current={activePage === 'admin' ? 'page' : undefined}
+                      onClick={() => handleNavClick(onNavigateAdmin)}
+                    >
+                      <Shield size={14} aria-hidden="true" />
+                      <span>Admin</span>
+                    </button>
+                  </li>
+                )}
 
                 <li className="site-menu-extras">
                   {activePage === 'command' && (
@@ -317,6 +342,31 @@ export function TopBar({
                     >
                       Athlete: {athlete.name}
                     </div>
+                  )}
+                  {currentUser ? (
+                    <button
+                      type="button"
+                      className="btn site-nav-btn"
+                      onClick={() => {
+                        closeMenu();
+                        onSignOut();
+                      }}
+                    >
+                      <LogOut size={13} aria-hidden="true" />
+                      <span>Sign Out ({currentUser.displayName})</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary site-nav-btn"
+                      onClick={() => {
+                        closeMenu();
+                        onOpenAuth();
+                      }}
+                    >
+                      <LogIn size={13} aria-hidden="true" />
+                      <span>Sign In</span>
+                    </button>
                   )}
                 </li>
               </ul>
@@ -376,6 +426,28 @@ export function TopBar({
             <RefreshCw size={14} className={syncing ? 'spin' : ''} aria-hidden="true" />
             <span className="sync-btn-label">{syncing ? 'Syncing…' : 'Sync'}</span>
           </button>
+
+          {currentUser ? (
+            <button
+              type="button"
+              className="btn desktop-only-control"
+              onClick={onSignOut}
+              title={`Signed in as ${currentUser.email} — click to sign out`}
+            >
+              <LogOut size={14} aria-hidden="true" />
+              <span>{currentUser.displayName}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary desktop-only-control"
+              onClick={onOpenAuth}
+              title="Sign in or register for live Intervals.icu sync"
+            >
+              <LogIn size={14} aria-hidden="true" />
+              <span>Sign In</span>
+            </button>
+          )}
 
           <button
             type="button"

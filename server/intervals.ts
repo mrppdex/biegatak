@@ -1,4 +1,4 @@
-import { db, getConfig, setConfig } from './db.js';
+import { db, getConfig, isAdminContext, setConfig } from './db.js';
 import {
   buildDerivedStreams,
   computeSplits,
@@ -11,9 +11,11 @@ import { enrichPointsWithWind } from './wind.js';
 const BASE_URL = 'https://intervals.icu/api/v1';
 
 export function getCredentials(): { athleteId: string; apiKey: string } {
+  const admin = isAdminContext();
   const athleteId =
-    getConfig('athlete_id') || process.env.INTERVALS_ATHLETE_ID || '';
-  const apiKey = getConfig('api_key') || process.env.INTERVALS_API_KEY || '';
+    getConfig('athlete_id') || (admin ? process.env.INTERVALS_ATHLETE_ID || '' : '');
+  const apiKey =
+    getConfig('api_key') || (admin ? process.env.INTERVALS_API_KEY || '' : '');
   return { athleteId, apiKey };
 }
 

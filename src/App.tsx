@@ -1,16 +1,20 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api } from './lib/api';
-import { loadRuntimeConfig, resetToSnapshotMode } from './lib/runtimeConfig';
+import { clearBackendSession, loadRuntimeConfig, resetToSnapshotMode } from './lib/runtimeConfig';
 import { loadViewConfig, saveViewConfig } from './lib/viewConfig';
 import type { OverviewResponse, ViewConfig } from './types/intervals';
+import type { AuthUser } from './types/auth';
 import { TopBar } from './components/TopBar';
 import { SettingsDialog } from './components/SettingsDialog';
+import { AuthDialog } from './components/AuthDialog';
+import { IntervalsOnboardingCard } from './components/IntervalsOnboardingCard';
 import { CommandCenter } from './components/CommandCenter/CommandCenter';
 
 const RunView = lazy(() => import('./components/RunView/RunView').then((m) => ({ default: m.RunView })));
 const PatternLab = lazy(() => import('./components/PatternLab/PatternLab').then((m) => ({ default: m.PatternLab })));
 const CoachView = lazy(() => import('./components/Coach/CoachView').then((m) => ({ default: m.CoachView })));
+const AdminPanel = lazy(() => import('./components/Admin/AdminPanel').then((m) => ({ default: m.AdminPanel })));
 
 function ViewLoadingFallback({ label }: { label: string }) {
   return (
@@ -29,6 +33,7 @@ type RouteState =
   | { page: 'command'; runId: null }
   | { page: 'patterns'; runId: null }
   | { page: 'coach'; runId: null; initialRunId?: string | null; initialPlanDate?: string | null }
+  | { page: 'admin'; runId: null }
   | { page: 'run'; runId: string };
 
 function parseHash(): RouteState {
@@ -36,6 +41,7 @@ function parseHash(): RouteState {
   const runMatch = h.match(/^#\/run\/([^/?#]+)/);
   if (runMatch) return { page: 'run', runId: decodeURIComponent(runMatch[1]) };
   if (h.startsWith('#/patterns')) return { page: 'patterns', runId: null };
+  if (h.startsWith('#/admin')) return { page: 'admin', runId: null };
   if (h.startsWith('#/coach')) {
     const qIdx = h.indexOf('?');
     let initialRunId: string | null = null;
@@ -64,8 +70,11 @@ export function App() {
   const [originPage, setOriginPage] = useState<'command' | 'patterns' | 'coach'>('command');
   const [activeRunName, setActiveRunName] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [configVersion, setConfigVersion] = useState(0);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [intervalsConfigured, setIntervalsConfigured] = useState(true);
 
   const updateConfig = useCallback((next: ViewConfig) => {
     setConfig(next);
@@ -76,6 +85,19 @@ export function App() {
     setLoading(true);
     setError(null);
     try {
+      const cfg = loadRuntimeConfig();
+      if (cfg.mode === 'live') {
+        const status = await api.getStatus();
+        setCurrentUser(status.user ?? null);
+        setIntervalsConfigured(Boolean(status.configured));
+        if (!status.configured) {
+          setOverview(null);
+          return;
+        }
+      } else {
+        setCurrentUser(null);
+        setIntervalsConfigured(true);
+      }
       const data = await api.getOverview(includeAll);
       setOverview(data);
     } catch (err: any) {
@@ -119,6 +141,12 @@ export function App() {
   const goPatternLab = useCallback(() => {
     window.location.hash = '#/patterns';
     setRoute({ page: 'patterns', runId: null });
+    setActiveRunName(null);
+  }, []);
+
+  const goAdmin = useCallback(() => {
+    window.location.hash = '#/admin';
+    setRoute({ page: 'admin', runId: null });
     setActiveRunName(null);
   }, []);
 
@@ -169,9 +197,40 @@ export function App() {
 
   const handleResetToSnapshot = () => {
     resetToSnapshotMode();
+    setCurrentUser(null);
+    setIntervalsConfigured(true);
     setError(null);
     setNotice('Switched back to Public Snapshot mode.');
     setConfigVersion((v) => v + 1);
+    if (route.page === 'admin') {
+      goCommandCenter();
+    }
+    loadOverview(allSports);
+  };
+
+  const handleAuthSuccess = (user: AuthUser) => {
+    setCurrentUser(user);
+    setError(null);
+    setNotice(null);
+    setConfigVersion((v) => v + 1);
+    loadOverview(allSports);
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore logout network errors
+    }
+    clearBackendSession();
+    setCurrentUser(null);
+    setIntervalsConfigured(true);
+    setError(null);
+    setNotice('Signed out. Switched back to Public Snapshot mode.');
+    setConfigVersion((v) => v + 1);
+    if (route.page === 'admin') {
+      goCommandCenter();
+    }
     loadOverview(allSports);
   };
 
@@ -189,6 +248,7 @@ export function App() {
     <div>
       <TopBar
         athlete={overview?.athlete ?? null}
+        currentUser={currentUser}
         activePage={route.page}
         activeRunName={route.page === 'run' ? activeRunName || route.runId : null}
         backLabel={
@@ -201,6 +261,7 @@ export function App() {
         onNavigateHome={goCommandCenter}
         onNavigatePatterns={goPatternLab}
         onNavigateCoach={() => goCoach()}
+        onNavigateAdmin={goAdmin}
         onBackFromRun={handleBackFromRun}
         units={config.units}
         onToggleUnits={() =>
@@ -215,6 +276,8 @@ export function App() {
         lastSyncAt={overview?.lastSyncAt ?? null}
         onSync={handleSync}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenAuth={() => setAuthOpen(true)}
+        onSignOut={handleSignOut}
         onOpenLayers={route.page === 'run' ? () => setLayersOpen(true) : undefined}
       />
 
@@ -313,6 +376,19 @@ export function App() {
             onSelectRun3D={openRun}
           />
         </Suspense>
+      ) : route.page === 'admin' ? (
+        <Suspense fallback={<ViewLoadingFallback label="Loading Admin Panel…" />}>
+          <AdminPanel currentUser={currentUser} />
+        </Suspense>
+      ) : loadRuntimeConfig().mode === 'live' && !intervalsConfigured && !loading ? (
+        <IntervalsOnboardingCard
+          displayName={currentUser?.displayName}
+          onConnected={() => {
+            setIntervalsConfigured(true);
+            setConfigVersion((v) => v + 1);
+            loadOverview(allSports);
+          }}
+        />
       ) : loading && !overview ? (
         <div style={{ minHeight: '72dvh', display: 'grid', placeItems: 'center', padding: '1.5rem' }}>
           <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
@@ -344,10 +420,20 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         units={config.units}
         onChangeUnits={(units) => updateConfig({ ...config, units })}
+        currentUser={currentUser}
+        onOpenAuth={() => setAuthOpen(true)}
+        onSignOut={handleSignOut}
         onConfigSaved={() => {
           setConfigVersion((v) => v + 1);
           loadOverview(allSports);
         }}
+      />
+
+      <AuthDialog
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        onAuthSuccess={handleAuthSuccess}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
     </div>
   );
