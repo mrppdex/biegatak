@@ -651,7 +651,48 @@ export const TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ['category', 'fact'],
     },
   },
+  {
+    name: 'get_cross_app_context',
+    description:
+      'Inspect recent 7-14 day Fieldwork strength/climbing load (lower-body/upper-body/finger fatigue) and active peer coach notes left by the Fieldwork AI Coach.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: 'acknowledge_peer_coach_note',
+    description: 'Acknowledge an active peer note from Fieldwork once factored into running guidance.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        noteId: { type: Type.STRING, description: 'Peer note UUID to acknowledge.' },
+      },
+      required: ['noteId'],
+    },
+  },
+  {
+    name: 'leave_peer_coach_note',
+    description:
+      'Leave a prioritized handoff note for the Fieldwork Strength Coach (e.g., heavy long run, trail climb, or VO2 intervals warning).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        category: {
+          type: Type.STRING,
+          description: "'fatigue_warning' | 'volume_adjustment' | 'injury_caution' | 'schedule_conflict' | 'recovery_clear' | 'goal_alignment'",
+        },
+        priority: { type: Type.STRING, description: "'low' | 'medium' | 'high'" },
+        message: { type: Type.STRING, description: 'Concise handoff guidance for Fieldwork.' },
+        ttlHours: { type: Type.NUMBER, description: 'Optional expiration in hours (default 48).' },
+      },
+      required: ['category', 'priority', 'message'],
+    },
+  },
 ];
+
+let activeTurnCrossAppContext: any = null;
+let activeTurnEmit: ((event: string, data: any) => void) | null = null;
 
 function hydrateActionRow(row: any): CoachActionRecord {
   return {
@@ -1083,6 +1124,47 @@ export async function executeCoachTool(
       return {
         output: mem,
         summary: `Saved memory (${mem.category})`,
+      };
+    }
+
+    case 'get_cross_app_context': {
+      const ctx = activeTurnCrossAppContext || { available: false, activePeerNotes: [], peerLoad: [] };
+      return {
+        output: ctx,
+        summary: `Cross-app: ${ctx.activePeerNotes?.length || 0} Fieldwork notes, ${ctx.peerLoad?.length || 0} peer sessions`,
+      };
+    }
+
+    case 'acknowledge_peer_coach_note': {
+      const noteId = String(args.noteId || '').trim();
+      if (!noteId) throw new Error('noteId is required');
+      activeTurnEmit?.('cross_app_action', { type: 'ack', noteId });
+      if (activeTurnCrossAppContext && Array.isArray(activeTurnCrossAppContext.activePeerNotes)) {
+        activeTurnCrossAppContext.activePeerNotes = activeTurnCrossAppContext.activePeerNotes.filter(
+          (n: any) => n.id !== noteId,
+        );
+      }
+      return {
+        output: { ok: true, noteId },
+        summary: `Acknowledged Fieldwork note ${noteId}`,
+      };
+    }
+
+    case 'leave_peer_coach_note': {
+      const message = String(args.message || '').trim();
+      if (!message) throw new Error('message is required');
+      const note = {
+        fromApp: 'biegatak',
+        toApp: 'fieldwork',
+        category: String(args.category || 'fatigue_warning'),
+        priority: String(args.priority || 'medium'),
+        message: message.slice(0, 600),
+        ttlHours: Number(args.ttlHours) || 48,
+      };
+      activeTurnEmit?.('cross_app_action', { type: 'create', note });
+      return {
+        output: { ok: true, note },
+        summary: `Left handoff note for Fieldwork (${note.priority})`,
       };
     }
 
@@ -1777,9 +1859,12 @@ export async function runCoachTurnStream(params: {
   runId?: string;
   model?: string;
   provider?: CoachProvider;
+  crossAppContext?: any;
   signal?: AbortSignal;
   emit: (event: string, data: any) => void;
 }) {
+  activeTurnCrossAppContext = params.crossAppContext || null;
+  activeTurnEmit = params.emit;
   const runtime = getCoachRuntimeConfig();
   const inferredProvider: CoachProvider =
     !params.provider &&

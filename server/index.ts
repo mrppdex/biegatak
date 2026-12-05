@@ -828,7 +828,7 @@ app.post('/api/coach/chat', async (req, res) => {
   }, 15000);
 
   try {
-    const { threadId, message, routine, runId, model, provider } = req.body || {};
+    const { threadId, message, routine, runId, model, provider, crossAppContext } = req.body || {};
     await runCoachTurnStream({
       threadId: typeof threadId === 'string' ? threadId : undefined,
       message: typeof message === 'string' ? message : undefined,
@@ -839,6 +839,7 @@ app.post('/api/coach/chat', async (req, res) => {
         provider === 'agy' || provider === 'aistudio' || provider === 'deepseek'
           ? provider
           : undefined,
+      crossAppContext: crossAppContext && typeof crossAppContext === 'object' ? crossAppContext : undefined,
       signal: ac.signal,
       emit,
     });

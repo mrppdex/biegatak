@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { cloudSync } from '../../lib/cloudSync';
 import { loadRuntimeConfig } from '../../lib/runtimeConfig';
 import type { UnitSystem } from '../../types/intervals';
 import type {
@@ -628,9 +629,9 @@ export function CoachView({
             placeholder={
               dashboard?.configured
                 ? 'Ask your coach about HRV readiness, next-block workouts, Pattern Lab drivers, or race pacing…'
-                : 'Configure your AI Coach provider in Settings to start chatting…'
+                : 'Local Coach active (add DeepSeek or Gemini key in Settings for full AI)…'
             }
-            disabled={!dashboard?.configured || streaming}
+            disabled={streaming}
           />
           {streaming ? (
             <button
@@ -646,7 +647,7 @@ export function CoachView({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={!dashboard?.configured || !input.trim()}
+              disabled={!input.trim()}
             >
               <Send size={14} />
               Send
@@ -662,6 +663,10 @@ export function CoachView({
         onAskPrompt={(prompt) => {
           setMobilePane('chat');
           sendTurn({ message: prompt });
+        }}
+        onAckPeerNote={async (noteId) => {
+          await cloudSync.ackPeerNote(noteId);
+          await loadDashboardAndThreads();
         }}
         onAddMemory={async (cat, fact) => {
           await api.addCoachMemory(cat, fact);

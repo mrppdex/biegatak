@@ -1,0 +1,350 @@
+import type { ActivitySummary } from '../types/intervals';
+import type {
+  CrossAppContextSummary,
+  CrossAppLoadEvent,
+  CrossAppPeerNote,
+  ReadinessSnapshot,
+} from '../types/coach';
+
+function clampScore(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function toMs(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return 0;
+}
+
+/**
+ * Normalize a BiegaTak running activity into the shared training_load_events schema.
+ */
+export function normalizeRunActivityToLoadEvent(act: ActivitySummary): CrossAppLoadEvent {
+  const occurredAt = act.start_date_local.includes('T')
+    ? (act.start_date_local.endsWith('Z') ? act.start_date_local : `${act.start_date_local}Z`)
+    : `${act.start_date_local}T12:00:00Z`;
+  const localDate = act.start_date_local.slice(0, 10);
+  const durationMin = Math.max(1, Math.round((act.moving_time ?? 0) / 60));
+  const distanceKm = Number(((act.distance ?? 0) / 1000).toFixed(2));
+  const elevationGainM = Math.round(act.total_elevation_gain ?? 0);
+  const loadScore = Math.round((act.icu_training_load ?? durationMin * 1.1) * 10) / 10;
+
+  const lowerName = (act.name || '').toLowerCase();
+  const isTrail = act.type === 'TrailRun' || elevationGainM >= 250;
+  const isLong = distanceKm >= 16 || durationMin >= 75;
+  const isIntervals = /interval|vo2|400|800|1000|track|fartlek|reps/.test(lowerName);
+  const isThreshold = /threshold|tempo|cruise|lactate|sub-?t/.test(lowerName);
+
+  const modality = isTrail
+    ? 'trail_run'
+    : isIntervals
+      ? 'run_intervals'
+      : isThreshold
+        ? 'run_threshold'
+        : isLong
+          ? 'run_long'
+          : 'run_easy';
+
+  const rpe = isIntervals ? 8.5 : isThreshold ? 8 : isLong ? 7.5 : 5.5;
+  const lowerBodyLoad = clampScore(
+    (distanceKm * 2.8 + elevationGainM * 0.06 + (isIntervals || isThreshold ? 22 : 8)),
+  );
+  const cardioLoad = clampScore(
+    (loadScore * 0.65 + (isIntervals || isThreshold ? 25 : 10)),
+  );
+
+  return {
+    sourceApp: 'biegatak',
+    externalEventId: String(act.id),
+    occurredAt,
+    localDate,
+    durationMin,
+    modality,
+    rpe,
+    loadScore,
+    lowerBodyLoad,
+    upperBodyLoad: 0,
+    fingerLoad: 0,
+    cardioLoad,
+    distanceKm,
+    elevationGainM,
+    soreness: {},
+    summary: `${distanceKm} km ${modality.replace('_', ' ')}${elevationGainM >= 100 ? ` (+${elevationGainM}m)` : ''} in ${durationMin}m (load ${loadScore})`,
+    metadata: {
+      name: act.name,
+      avgHr: act.average_heartrate ?? null,
+    },
+  };
+}
+
+/**
+ * Evaluate recent runs (<36h) and emit prioritized peer coach notes for Fieldwork.
+ */
+export function evaluateRunningHandoffNotes(
+  activities: ActivitySummary[],
+  nowMs = Date.now(),
+): Array<{
+  fromApp: 'biegatak';
+  toApp: 'fieldwork';
+  category: CrossAppPeerNote['category'];
+  priority: CrossAppPeerNote['priority'];
+  message: string;
+  context: Record<string, unknown>;
+  dedupeKey: string;
+  ttlHours: number;
+}> {
+  const cutoffMs = nowMs - 36 * 3600 * 1000;
+  const notes: Array<any> = [];
+
+  for (const act of activities) {
+    if (act.type !== 'Run' && act.type !== 'TrailRun') continue;
+    const ev = normalizeRunActivityToLoadEvent(act);
+    const ts = Date.parse(ev.occurredAt || '');
+    const lowerBody = ev.lowerBodyLoad ?? 0;
+    if (!Number.isFinite(ts) || ts < cutoffMs || ts > nowMs + 6 * 3600 * 1000) continue;
+
+    if (
+      (ev.distanceKm ?? 0) >= 16 ||
+      (ev.elevationGainM ?? 0) >= 400 ||
+      lowerBody >= 70 ||
+      ev.modality === 'run_intervals' ||
+      ev.modality === 'run_threshold'
+    ) {
+      notes.push({
+        fromApp: 'biegatak',
+        toApp: 'fieldwork',
+        category: 'fatigue_warning',
+        priority: (ev.distanceKm ?? 0) >= 18 || (ev.elevationGainM ?? 0) >= 450 || lowerBody >= 80 ? 'high' : 'medium',
+        message: `BiegaTak logged ${ev.distanceKm ?? 0} km (${ev.modality.replace('_', ' ')}${ev.elevationGainM ? `, +${ev.elevationGainM}m` : ''}) on ${ev.localDate}. Trim heavy lower-body strength volume for 24–48h.`,
+        context: {
+          activityId: act.id,
+          distanceKm: ev.distanceKm,
+          elevationGainM: ev.elevationGainM,
+          lowerBodyLoad: lowerBody,
+        },
+        dedupeKey: `bt-run-${act.id}`,
+        ttlHours: 48,
+      });
+    }
+  }
+
+  return notes.slice(0, 3);
+}
+
+/**
+ * Merge synced Fieldwork load & active peer notes into BiegaTak's ReadinessSnapshot.
+ */
+export function applyCrossAppToReadiness(
+  readiness: ReadinessSnapshot,
+  crossApp: CrossAppContextSummary | null | undefined,
+  nowMs = Date.now(),
+): ReadinessSnapshot {
+  if (!crossApp) return readiness;
+
+  const peerLoad = Array.isArray(crossApp.peerLoad)
+    ? crossApp.peerLoad
+    : Array.isArray(crossApp.recentLoad)
+      ? crossApp.recentLoad.filter((e) => (e.source_app ?? e.sourceApp) === 'fieldwork')
+      : [];
+
+  const cutoff48h = nowMs - 48 * 3600 * 1000;
+  const existingKeys = new Set(
+    (readiness.recentCrossTraining48h || []).map(
+      (c) => `${c.date}|${c.name.toLowerCase()}`,
+    ),
+  );
+
+  const mergedCross = [...(readiness.recentCrossTraining48h || [])];
+  let heavyLegs48h = false;
+
+  for (const ev of peerLoad) {
+    const occurredStr = ev.occurred_at ?? ev.occurredAt ?? '';
+    const ts = Date.parse(occurredStr);
+    if (!Number.isFinite(ts) || ts < cutoff48h || ts > nowMs + 6 * 3600 * 1000) continue;
+
+    const localDate = ev.local_date ?? ev.localDate ?? occurredStr.slice(0, 10);
+    const label = `Fieldwork: ${ev.modality || 'strength'}`;
+    const dedupe = `${localDate}|${label.toLowerCase()}`;
+    const lowerLoad = Number(ev.lower_body_load ?? ev.lowerBodyLoad ?? 0);
+    if (lowerLoad >= 60) heavyLegs48h = true;
+
+    if (!existingKeys.has(dedupe)) {
+      existingKeys.add(dedupe);
+      mergedCross.push({
+        id: `fw-${ev.external_event_id ?? ev.externalEventId ?? localDate}`,
+        date: localDate,
+        type: ev.modality === 'fingerboard' || ev.modality === 'climbing_strength' ? 'RockClimbing' : 'WeightTraining',
+        name: ev.summary || label,
+        hoursAgo: Math.max(1, Math.round((nowMs - ts) / 3600000)),
+        load: Math.round(Number(ev.load_score ?? ev.loadScore ?? 45)),
+      });
+    }
+  }
+
+  const activeNotes = Array.isArray(crossApp.activePeerNotes) ? crossApp.activePeerNotes : [];
+  const highNote = activeNotes.find(
+    (n) => n.priority === 'high' && (n.category === 'fatigue_warning' || n.category === 'injury_caution'),
+  );
+
+  let verdict = readiness.verdict;
+  const reasons = [...(readiness.reasons || [])];
+  let recommendation = readiness.recommendation;
+
+  if (heavyLegs48h || highNote) {
+    if (verdict === 'GREEN') verdict = 'AMBER';
+    if (highNote) {
+      reasons.unshift(`Fieldwork Coach Note: ${highNote.message}`);
+    } else {
+      reasons.unshift('Fieldwork logged heavy lower-body strength within 48h — keep today easy (≤151 bpm).');
+    }
+    recommendation =
+      'Cross-app lower-body fatigue detected from Fieldwork. Favor easy aerobic running (≤151 bpm) or allow extra recovery before quality.';
+  }
+
+  return {
+    ...readiness,
+    verdict,
+    reasons,
+    recommendation,
+    recentCrossTraining48h: mergedCross,
+  };
+}
+
+function mergeTombstones(
+  localMap: Record<string, number> = {},
+  remoteMap: Record<string, number> = {},
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [id, ts] of [...Object.entries(remoteMap), ...Object.entries(localMap)]) {
+    const t = toMs(ts);
+    if (t > (out[id] || 0)) out[id] = t;
+  }
+  return out;
+}
+
+/**
+ * Deterministic conflict-safe merge for BiegaTak cloud sync (strips secrets defensively).
+ */
+export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any {
+  const strip = (s: any) => {
+    if (!isPlainObject(s)) return {};
+    const c = structuredClone(s);
+    if (isPlainObject(c.runtimeConfig)) {
+      delete c.runtimeConfig.deepseekApiKey;
+      delete c.runtimeConfig.geminiApiKey;
+      delete c.runtimeConfig.maptilerKey;
+      delete c.runtimeConfig.backendToken;
+    }
+    return c;
+  };
+
+  const local = strip(localRaw);
+  const remote = strip(remoteRaw);
+  if (!Object.keys(remote).length) return local;
+  if (!Object.keys(local).length) return remote;
+
+  const localCoach = isPlainObject(local.coachStore) ? local.coachStore : {};
+  const remoteCoach = isPlainObject(remote.coachStore) ? remote.coachStore : {};
+  const deletedThreads = mergeTombstones(localCoach.deletedThreadIds, remoteCoach.deletedThreadIds);
+  const deletedMemories = mergeTombstones(localCoach.deletedMemoryIds, remoteCoach.deletedMemoryIds);
+
+  const threadMap = new Map<string, any>();
+  for (const t of [...(remoteCoach.threads || []), ...(localCoach.threads || [])]) {
+    if (!isPlainObject(t) || !t.id) continue;
+    const delTs = deletedThreads[t.id] || 0;
+    const updTs = toMs(t.updatedAt || t.createdAt);
+    if (delTs > updTs) continue;
+    const prev = threadMap.get(t.id);
+    if (!prev || updTs >= toMs(prev.updatedAt || prev.createdAt)) {
+      threadMap.set(t.id, t);
+    }
+  }
+  const threads = [...threadMap.values()].sort((a, b) => toMs(b.updatedAt) - toMs(a.updatedAt));
+
+  const messagesByThread: Record<string, any[]> = {};
+  for (const thr of threads) {
+    const byKey = new Map<string, any>();
+    for (const m of [
+      ...(remoteCoach.messagesByThread?.[thr.id] || []),
+      ...(localCoach.messagesByThread?.[thr.id] || []),
+    ]) {
+      if (!isPlainObject(m)) continue;
+      const key = m.clientId
+        ? String(m.clientId)
+        : `${m.createdAt ?? ''}|${m.role ?? ''}|${String(m.content || '').slice(0, 48)}`;
+      if (!byKey.has(key)) byKey.set(key, m);
+    }
+    messagesByThread[thr.id] = [...byKey.values()].sort(
+      (a, b) => toMs(a.createdAt) - toMs(b.createdAt) || Number(a.id || 0) - Number(b.id || 0),
+    );
+  }
+
+  const memMap = new Map<string, any>();
+  for (const m of [...(remoteCoach.memories || []), ...(localCoach.memories || [])]) {
+    if (!isPlainObject(m)) continue;
+    if ((deletedMemories[String(m.id ?? '')] || 0) > toMs(m.createdAt)) continue;
+    const key = `${m.category || ''}|${String(m.fact || '').trim().toLowerCase()}`;
+    if (!memMap.has(key)) memMap.set(key, m);
+  }
+
+  const actionsById: Record<string, any> = { ...(remoteCoach.actionsById || {}) };
+  for (const [id, act] of Object.entries(localCoach.actionsById || {})) {
+    const prev = actionsById[id];
+    if (!prev) {
+      actionsById[id] = act;
+      continue;
+    }
+    const prevDone = prev.status !== 'pending';
+    const nextDone = (act as any).status !== 'pending';
+    if (
+      (nextDone && !prevDone) ||
+      (nextDone === prevDone &&
+        toMs((act as any).resolvedAt || (act as any).createdAt) >= toMs(prev.resolvedAt || prev.createdAt))
+    ) {
+      actionsById[id] = act;
+    }
+  }
+
+  const useLocal = toMs(local.updatedAt) >= toMs(remote.updatedAt);
+
+  return {
+    app: 'biegatak',
+    updatedAt: Math.max(toMs(local.updatedAt), toMs(remote.updatedAt), Date.now()),
+    runtimeConfig: useLocal ? local.runtimeConfig || remote.runtimeConfig : remote.runtimeConfig || local.runtimeConfig,
+    viewConfig: useLocal ? local.viewConfig || remote.viewConfig : remote.viewConfig || local.viewConfig,
+    coachStore: {
+      todayAnchor:
+        String(localCoach.todayAnchor || '') >= String(remoteCoach.todayAnchor || '')
+          ? localCoach.todayAnchor
+          : remoteCoach.todayAnchor,
+      profile: useLocal ? localCoach.profile || remoteCoach.profile : remoteCoach.profile || localCoach.profile,
+      memories: [...memMap.values()],
+      threads,
+      messagesByThread,
+      actionsById,
+      shoeOverrides: {
+        activityOverrides: {
+          ...(remoteCoach.shoeOverrides?.activityOverrides || {}),
+          ...(localCoach.shoeOverrides?.activityOverrides || {}),
+        },
+        dateOverrides: {
+          ...(remoteCoach.shoeOverrides?.dateOverrides || {}),
+          ...(localCoach.shoeOverrides?.dateOverrides || {}),
+        },
+      },
+      deletedThreadIds: deletedThreads,
+      deletedMemoryIds: deletedMemories,
+      nextMemoryId: Math.max(Number(localCoach.nextMemoryId || 100), Number(remoteCoach.nextMemoryId || 100)),
+      nextMessageId: Math.max(Number(localCoach.nextMessageId || 100), Number(remoteCoach.nextMessageId || 100)),
+    },
+  };
+}

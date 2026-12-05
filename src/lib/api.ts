@@ -35,6 +35,8 @@ import {
   saveRuntimeConfig,
 } from './runtimeConfig';
 import { snapshotApi } from '../data/snapshotApi';
+import { cloudSync, getCachedCrossAppContext } from './cloudSync';
+import { applyCrossAppToReadiness } from './crossAppCoach';
 
 export class LiveApiError extends Error {
   status: number;
@@ -432,10 +434,16 @@ export const api = {
         }>(provider ? `/api/coach/models?provider=${encodeURIComponent(provider)}` : '/api/coach/models')
       : snapshotApi.getCoachModels(provider),
 
-  getCoachDashboard: () =>
-    isLiveMode()
-      ? liveJsonFetch<CoachDashboardResponse>('/api/coach/dashboard')
-      : snapshotApi.getCoachDashboard(),
+  getCoachDashboard: async () => {
+    if (!isLiveMode()) return snapshotApi.getCoachDashboard();
+    const dash = await liveJsonFetch<CoachDashboardResponse>('/api/coach/dashboard');
+    const crossApp = getCachedCrossAppContext();
+    return {
+      ...dash,
+      readiness: applyCrossAppToReadiness(dash.readiness, crossApp),
+      crossApp,
+    };
+  },
 
   getCoachThreads: () =>
     isLiveMode()
@@ -490,7 +498,10 @@ export const api = {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            ...payload,
+            crossAppContext: getCachedCrossAppContext(),
+          }),
         },
         timeoutMs,
         signal
@@ -522,7 +533,15 @@ export const api = {
       }
       if (dataLines.length > 0) {
         try {
-          onEvent(eventName, JSON.parse(dataLines.join('\n')));
+          const parsedData = JSON.parse(dataLines.join('\n'));
+          if (eventName === 'cross_app_action') {
+            if (parsedData?.type === 'ack' && parsedData.noteId) {
+              void cloudSync.ackPeerNote(parsedData.noteId);
+            } else if (parsedData?.type === 'create' && parsedData.note) {
+              void cloudSync.createPeerNote(parsedData.note);
+            }
+          }
+          onEvent(eventName, parsedData);
         } catch {
           // ignore partial JSON
         }

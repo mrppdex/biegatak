@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, LiveApiError } from '../lib/api';
+import { cloudSync, type CloudIdentityCapabilities } from '../lib/cloudSync';
 import {
   getEffectiveBackendUrl,
   loadRuntimeConfig,
@@ -19,22 +20,39 @@ import {
 import type { AuthUser, BootstrapStatusResponse } from '../types/auth';
 
 type AuthTab = 'login' | 'register' | 'reset' | 'setup';
+type AuthScope = 'cloud' | 'live';
 
 interface AuthDialogProps {
   open: boolean;
+  initialMode?: 'cloud' | 'invite' | 'recovery' | 'live';
+  inviteToken?: string;
   onClose: () => void;
   onAuthSuccess: (user: AuthUser) => void;
+  onCloudAuthSuccess?: () => void;
   onOpenSettings: () => void;
 }
 
 export function AuthDialog({
   open,
+  initialMode = 'cloud',
+  inviteToken = '',
   onClose,
   onAuthSuccess,
+  onCloudAuthSuccess,
   onOpenSettings,
 }: AuthDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
+  const [scope, setScope] = useState<AuthScope>(initialMode === 'live' ? 'live' : 'cloud');
+  const [cloudCaps, setCloudCaps] = useState<CloudIdentityCapabilities>({
+    available: false,
+    disableSignup: true,
+    providers: [],
+  });
+  const [cloudMode, setCloudMode] = useState<'signin' | 'forgot' | 'invite' | 'recovery'>(
+    initialMode === 'invite' ? 'invite' : initialMode === 'recovery' ? 'recovery' : 'signin',
+  );
+  const [cloudUser, setCloudUser] = useState(() => cloudSync.getStatus().user);
   const [tab, setTab] = useState<AuthTab>('login');
   const [backendUrl, setBackendUrl] = useState(() => getEffectiveBackendUrl());
   const [bootstrap, setBootstrap] = useState<BootstrapStatusResponse | null>(null);
@@ -83,18 +101,24 @@ export function AuthDialog({
 
     if (open) {
       if (!dialog.open) dialog.showModal();
+      setScope(initialMode === 'live' ? 'live' : 'cloud');
+      setCloudMode(
+        initialMode === 'invite' ? 'invite' : initialMode === 'recovery' ? 'recovery' : 'signin',
+      );
+      setCloudUser(cloudSync.getStatus().user);
+      void cloudSync.getCapabilities().then((caps) => setCloudCaps(caps));
       const effective = getEffectiveBackendUrl(loadRuntimeConfig());
       setBackendUrl(effective);
       setNotice(null);
       setPassword('');
       setConfirmPassword('');
-      if (effective) {
+      if (effective && initialMode === 'live') {
         checkBootstrap(effective);
       }
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open]);
+  }, [open, initialMode]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -243,9 +267,19 @@ export function AuthDialog({
         }}
       >
         <div>
-          <span className="card-eyebrow">Live Backend Account</span>
+          <span className="card-eyebrow">
+            {scope === 'cloud' ? 'PAWEL-DOS Cloud Sync (Netlify Identity)' : 'Live Backend Account'}
+          </span>
           <h1 id="auth-dialog-title" className="card-title" style={{ marginTop: 2 }}>
-            {tab === 'login'
+            {scope === 'cloud'
+              ? cloudUser
+                ? 'Cloud Sync Connected'
+                : cloudMode === 'invite'
+                ? 'Accept Invitation'
+                : cloudMode === 'recovery'
+                ? 'Set New Password'
+                : 'Sign In to Cloud Sync'
+              : tab === 'login'
               ? 'Sign In to Biegatak'
               : tab === 'register'
               ? 'Request Account Access'
@@ -264,6 +298,188 @@ export function AuthDialog({
         </button>
       </div>
 
+      <div style={{ padding: '0.85rem 1.2rem 0', display: 'flex', gap: 8 }}>
+        <button
+          type="button"
+          className="toolbar-btn"
+          style={{ flex: 1 }}
+          aria-pressed={scope === 'cloud'}
+          onClick={() => {
+            setScope('cloud');
+            setNotice(null);
+          }}
+        >
+          Cloud Sync (Fieldwork + BiegaTak)
+        </button>
+        <button
+          type="button"
+          className="toolbar-btn"
+          style={{ flex: 1 }}
+          aria-pressed={scope === 'live'}
+          onClick={() => {
+            setScope('live');
+            setNotice(null);
+            if (backendUrl) void checkBootstrap(backendUrl);
+          }}
+        >
+          Live Backend (Intervals.icu)
+        </button>
+      </div>
+
+      {scope === 'cloud' ? (
+        <div style={{ padding: '1.15rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+          {cloudUser ? (
+            <>
+              <div className="mono" style={{ fontSize: '0.8rem' }}>
+                Signed in as <strong>{cloudUser.email}</strong>
+              </div>
+              <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                Your BiegaTak settings, coach threads, encrypted DeepSeek API key, and Fieldwork cross-app notes sync automatically.
+              </p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    await cloudSync.syncNow('push');
+                    onCloudAuthSuccess?.();
+                    setNotice({ kind: 'ok', text: 'Cloud sync complete.' });
+                  }}
+                >
+                  Sync Now
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    await cloudSync.signOut(true);
+                    setCloudUser(null);
+                    onCloudAuthSuccess?.();
+                    dialogRef.current?.close();
+                  }}
+                >
+                  Sign Out
+                </button>
+              </div>
+            </>
+          ) : (
+            <form
+              style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setNotice(null);
+                setSubmitting(true);
+                try {
+                  if (cloudMode === 'invite' && inviteToken) {
+                    const u = await cloudSync.acceptInvite(inviteToken, password);
+                    setCloudUser(u);
+                    onCloudAuthSuccess?.();
+                    dialogRef.current?.close();
+                  } else if (cloudMode === 'recovery') {
+                    await cloudSync.completeRecoveryPassword(password);
+                    onCloudAuthSuccess?.();
+                    dialogRef.current?.close();
+                  } else if (cloudMode === 'forgot') {
+                    await cloudSync.requestPasswordRecovery(email.trim());
+                    setNotice({ kind: 'ok', text: 'Recovery email sent if that address exists.' });
+                  } else {
+                    const u = await cloudSync.login(email.trim(), password);
+                    setCloudUser(u);
+                    onCloudAuthSuccess?.();
+                    dialogRef.current?.close();
+                  }
+                } catch (err: any) {
+                  setNotice({ kind: 'error', text: err?.message || 'Cloud authentication failed.' });
+                } finally {
+                  setSubmitting(false);
+                }
+              }}
+            >
+              {cloudCaps.providers.length > 0 && cloudMode === 'signin' && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {cloudCaps.providers.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className="btn"
+                      onClick={() => cloudSync.oauthLogin(p)}
+                    >
+                      Sign in with {p}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {cloudMode !== 'invite' && cloudMode !== 'recovery' && (
+                <div>
+                  <label htmlFor="cloud-auth-email" className="mono" style={{ fontSize: '0.72rem' }}>
+                    Email
+                  </label>
+                  <input
+                    id="cloud-auth-email"
+                    type="email"
+                    autoComplete="username"
+                    spellCheck={false}
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+              )}
+              {cloudMode !== 'forgot' && (
+                <div>
+                  <label htmlFor="cloud-auth-pw" className="mono" style={{ fontSize: '0.72rem' }}>
+                    {cloudMode === 'invite' || cloudMode === 'recovery' ? 'New Password' : 'Password'}
+                  </label>
+                  <input
+                    id="cloud-auth-pw"
+                    type="password"
+                    autoComplete={cloudMode === 'signin' ? 'current-password' : 'new-password'}
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                </div>
+              )}
+              {notice && (
+                <div className="mono" style={{ fontSize: '0.76rem', color: notice.kind === 'error' ? 'var(--accent-hot)' : 'var(--accent-hit)' }}>
+                  {notice.text}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="submit" className="btn btn-primary" disabled={submitting}>
+                  {cloudMode === 'forgot'
+                    ? 'Send Reset Link'
+                    : cloudMode === 'invite'
+                    ? 'Activate Account'
+                    : cloudMode === 'recovery'
+                    ? 'Update Password'
+                    : 'Sign In'}
+                </button>
+                {cloudMode === 'signin' && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setCloudMode('forgot')}
+                  >
+                    Forgot Password
+                  </button>
+                )}
+                {cloudMode === 'forgot' && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setCloudMode('signin')}
+                  >
+                    Back to Sign In
+                  </button>
+                )}
+              </div>
+            </form>
+          )}
+        </div>
+      ) : (
       <form
         onSubmit={handleSubmit}
         style={{ padding: '1.15rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.95rem' }}
@@ -527,6 +743,7 @@ export function AuthDialog({
           </div>
         </div>
       </form>
+      )}
     </dialog>
   );
 }

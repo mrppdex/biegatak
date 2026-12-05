@@ -27,6 +27,7 @@ interface CoachBriefingRailProps {
   onAskPrompt: (prompt: string) => void;
   onAddMemory: (category: string, fact: string) => Promise<void>;
   onDeleteMemory: (id: number) => Promise<void>;
+  onAckPeerNote?: (noteId: string) => Promise<void>;
 }
 
 type RailTab = 'readiness' | 'weather' | 'aerobic' | 'shoes' | 'memory';
@@ -50,6 +51,7 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
   onAskPrompt,
   onAddMemory,
   onDeleteMemory,
+  onAckPeerNote,
 }: CoachBriefingRailProps) {
   const [tab, setTab] = useState<RailTab>('readiness');
   const [memCat, setMemCat] = useState('finding');
@@ -66,7 +68,8 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
     );
   }
 
-  const { readiness, efficiency, shoes, weather, upcomingEvents, memories, todayForecast } = dashboard;
+  const { readiness, efficiency, shoes, weather, upcomingEvents, memories, todayForecast, crossApp } = dashboard;
+  const activeFieldworkNotes = crossApp?.activePeerNotes || [];
   const verdictPill =
     readiness.verdict === 'GREEN'
       ? 'pill-hit'
@@ -206,6 +209,32 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 </ul>
               )}
             </div>
+
+            {activeFieldworkNotes.length > 0 && (
+              <div className="coach-rail-section">
+                <div className="card-eyebrow">Fieldwork Cross-App Coach Notes</div>
+                {activeFieldworkNotes.map((note) => (
+                  <div key={note.id} className="coach-rail-note" style={{ marginBottom: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <span className={`pill ${note.priority === 'high' ? 'pill-hot' : 'pill-warn'}`} style={{ fontSize: '0.62rem' }}>
+                        {note.priority.toUpperCase()} · {note.category.replace('_', ' ')}
+                      </span>
+                      {onAckPeerNote && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ fontSize: '0.66rem', padding: '0.15rem 0.45rem' }}
+                          onClick={() => void onAckPeerNote(note.id)}
+                        >
+                          Acknowledge
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ fontSize: '0.78rem', marginTop: 4, lineHeight: 1.4 }}>{note.message}</div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {todayForecast && (
               <div className="coach-rail-section">

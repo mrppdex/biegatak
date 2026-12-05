@@ -1,0 +1,177 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyCrossAppToReadiness,
+  evaluateRunningHandoffNotes,
+  mergeBiegatakLocalAndRemote,
+  normalizeRunActivityToLoadEvent,
+} from '../crossAppCoach.ts';
+import {
+  buildLocalSnapshotCoachReply,
+  getSnapshotCoachDashboard,
+} from '../../data/snapshotCoach.ts';
+import type { ActivitySummary } from '../../types/intervals.ts';
+import type { ReadinessSnapshot } from '../../types/coach.ts';
+
+describe('BiegaTak cross-app coach & sync', () => {
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+
+  it('normalizes run activities and emits Fieldwork fatigue warnings for long/hard runs', () => {
+    const longRun: ActivitySummary = {
+      id: 'i9991',
+      start_date_local: '2026-12-05T07:00:00',
+      type: 'TrailRun',
+      name: 'Montenvers Long Climb',
+      distance: 21350,
+      moving_time: 6300,
+      total_elevation_gain: 520,
+      average_speed: 3.38,
+      average_heartrate: 152,
+      icu_training_load: 132,
+    };
+
+    const ev = normalizeRunActivityToLoadEvent(longRun);
+    assert.equal(ev.sourceApp, 'biegatak');
+    assert.equal(ev.modality, 'trail_run');
+    assert.equal(ev.distanceKm, 21.35);
+    assert.equal(ev.elevationGainM, 520);
+    assert.ok((ev.lowerBodyLoad ?? 0) >= 80);
+
+    const notes = evaluateRunningHandoffNotes([longRun], nowMs);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].toApp, 'fieldwork');
+    assert.equal(notes[0].priority, 'high');
+    assert.equal(notes[0].dedupeKey, 'bt-run-i9991');
+  });
+
+  it('downgrades GREEN readiness to AMBER when Fieldwork reports heavy legs or high-priority note', () => {
+    const baseReadiness: ReadinessSnapshot = {
+      asOfDate: '2026-12-05',
+      verdict: 'GREEN',
+      reasons: ['HRV stable'],
+      recommendation: 'Proceed as planned.',
+      hrv: {
+        todayMs: 70,
+        mean60Ms: 68,
+        sd60Ms: 4,
+        lowBoundMs: 66,
+        highBoundMs: 70,
+        n60: 60,
+        legacyLowDaysInLast3: 0,
+        legacyRuleTriggered: false,
+        todayZ: 0.5,
+        lnMean60: 4.2,
+        lnSd60: 0.06,
+        swcLowLn: 4.17,
+        swcHighLn: 4.23,
+        lnMean7: 4.22,
+        lnCv7Pct: 1.5,
+        rawCv7Pct: 4.0,
+        lnStatus: 'normal',
+        recent7Days: [],
+      },
+      rhr: { todayBpm: 45, mean60Bpm: 46, sd60Bpm: 1.5, todayZ: -0.6 },
+      sleep: { lastNightH: 7.8, median60H: 7.5, balance3dH: 0.5 },
+      load: {
+        ctl: 54,
+        atl: 55,
+        tsb: -1,
+        ewmaAcuteRun: 50,
+        ewmaChronicRun: 52,
+        ewmaAcwrRun: 0.96,
+        ewmaAcwrStatus: 'sweet_spot',
+        ewmaAcuteAll: 55,
+        ewmaChronicAll: 54,
+        ewmaAcwrAll: 1.02,
+        monotony7dRun: 1.3,
+        strain7dRun: 400,
+        monotony7dAll: 1.4,
+        strain7dAll: 450,
+        runLoad7d: 310,
+        allLoad7d: 340,
+      },
+      recentCrossTraining48h: [],
+    };
+
+    const adjusted = applyCrossAppToReadiness(
+      baseReadiness,
+      {
+        app: 'biegatak',
+        recentLoad: [],
+        peerLoad: [
+          {
+            source_app: 'fieldwork',
+            external_event_id: 'fw-legs-1',
+            occurred_at: '2026-12-04T18:00:00Z',
+            local_date: '2026-12-04',
+            duration_min: 45,
+            modality: 'run_conditioning',
+            rpe: 9,
+            load_score: 405,
+            lower_body_load: 78,
+            summary: '45m Fieldwork lower-body strength',
+          },
+        ],
+        activePeerNotes: [
+          {
+            id: 'note-fw-1',
+            from_app: 'fieldwork',
+            to_app: 'biegatak',
+            category: 'fatigue_warning',
+            priority: 'high',
+            message: 'Heavy lower-body strength logged; keep runs easy <=151 bpm.',
+            created_at: '2026-12-04T19:00:00Z',
+            expires_at: '2026-12-06T19:00:00Z',
+          },
+        ],
+      },
+      nowMs,
+    );
+
+    assert.equal(adjusted.verdict, 'AMBER');
+    assert.equal(adjusted.recentCrossTraining48h.length, 1);
+    assert.ok(adjusted.reasons[0].includes('Fieldwork Coach Note'));
+  });
+
+  it('merges BiegaTak state with deletion tombstones and strips secrets', () => {
+    const merged = mergeBiegatakLocalAndRemote(
+      {
+        updatedAt: 5000,
+        runtimeConfig: { mode: 'snapshot', deepseekApiKey: 'sk-local', deepseekModel: 'deepseek-chat' },
+        coachStore: {
+          todayAnchor: '2026-12-05',
+          threads: [{ id: 't1', title: 'Keep', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-05T08:00:00Z' }],
+          deletedThreadIds: { t_old: Date.parse('2026-12-05T09:00:00Z') },
+          messagesByThread: { t1: [{ id: 1, clientId: 'm1', role: 'user', content: 'Hi', createdAt: '2026-12-05T08:00:00Z' }] },
+          memories: [],
+          actionsById: {},
+        },
+      },
+      {
+        updatedAt: 4000,
+        runtimeConfig: { mode: 'snapshot', deepseekApiKey: 'sk-remote' },
+        coachStore: {
+          todayAnchor: '2026-12-04',
+          threads: [
+            { id: 't1', title: 'Keep', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-04T08:00:00Z' },
+            { id: 't_old', title: 'Old', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' },
+          ],
+          messagesByThread: { t1: [{ id: 2, clientId: 'm2', role: 'assistant', content: 'Hello', createdAt: '2026-12-05T08:01:00Z' }] },
+          memories: [],
+          actionsById: {},
+        },
+      },
+    );
+
+    assert.equal(merged.runtimeConfig.deepseekApiKey, undefined);
+    assert.deepEqual(merged.coachStore.threads.map((t: any) => t.id), ['t1']);
+    assert.equal(merged.coachStore.messagesByThread.t1.length, 2);
+  });
+
+  it('produces deterministic local fallback coach replies grounded in snapshot dashboard', () => {
+    const dash = getSnapshotCoachDashboard();
+    const reply = buildLocalSnapshotCoachReply(dash, 'interference', 'Check Fieldwork interference');
+    assert.ok(reply.includes('Cross-Training & Interference Audit'));
+    assert.ok(reply.includes(dash.readiness.verdict));
+  });
+});

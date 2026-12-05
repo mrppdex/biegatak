@@ -1,6 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api } from './lib/api';
+import { cloudSync, type CloudSyncStatus } from './lib/cloudSync';
+import { evaluateRunningHandoffNotes, normalizeRunActivityToLoadEvent } from './lib/crossAppCoach';
 import { clearBackendSession, loadRuntimeConfig, resetToSnapshotMode } from './lib/runtimeConfig';
 import { loadViewConfig, saveViewConfig } from './lib/viewConfig';
 import type { OverviewResponse, ViewConfig } from './types/intervals';
@@ -74,11 +76,38 @@ export function App() {
   const [layersOpen, setLayersOpen] = useState(false);
   const [configVersion, setConfigVersion] = useState(0);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>(() => cloudSync.getStatus());
+  const [authInitialMode, setAuthInitialMode] = useState<'cloud' | 'invite' | 'recovery' | 'live'>('cloud');
+  const [inviteToken, setInviteToken] = useState<string>('');
   const [intervalsConfigured, setIntervalsConfigured] = useState(true);
 
   const updateConfig = useCallback((next: ViewConfig) => {
     setConfig(next);
     saveViewConfig(next);
+    cloudSync.schedulePush();
+  }, []);
+
+  useEffect(() => {
+    const unsub = cloudSync.subscribe((st) => setCloudStatus(st));
+    cloudSync
+      .init()
+      .then((res) => {
+        if (res.user) {
+          setConfigVersion((v) => v + 1);
+        }
+        if (res.callbackType === 'invite' && res.inviteToken) {
+          setInviteToken(res.inviteToken);
+          setAuthInitialMode('invite');
+          setAuthOpen(true);
+        } else if (res.callbackType === 'recovery') {
+          setAuthInitialMode('recovery');
+          setAuthOpen(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      unsub();
+    };
   }, []);
 
   const loadOverview = useCallback(async (includeAll: boolean) => {
@@ -100,6 +129,20 @@ export function App() {
       }
       const data = await api.getOverview(includeAll);
       setOverview(data);
+      if (cloudSync.getStatus().user && Array.isArray(data.activities)) {
+        const cutoff14d = Date.now() - 14 * 24 * 3600 * 1000;
+        const recentRuns = data.activities
+          .filter((a) => (a.type === 'Run' || a.type === 'TrailRun') && Date.parse(a.start_date_local) >= cutoff14d)
+          .slice(0, 30);
+        if (recentRuns.length > 0) {
+          const events = recentRuns.map(normalizeRunActivityToLoadEvent);
+          const handoffNotes = evaluateRunningHandoffNotes(recentRuns);
+          void cloudSync.pushLoadEvents(events);
+          for (const n of handoffNotes) {
+            void cloudSync.createPeerNote(n);
+          }
+        }
+      }
     } catch (err: any) {
       setError(err?.message || 'Could not load Intervals.icu overview');
     } finally {
@@ -249,6 +292,8 @@ export function App() {
       <TopBar
         athlete={overview?.athlete ?? null}
         currentUser={currentUser}
+        cloudUser={cloudStatus.user}
+        cloudSyncState={cloudStatus.state}
         activePage={route.page}
         activeRunName={route.page === 'run' ? activeRunName || route.runId : null}
         backLabel={
@@ -431,8 +476,17 @@ export function App() {
 
       <AuthDialog
         open={authOpen}
-        onClose={() => setAuthOpen(false)}
+        initialMode={authInitialMode}
+        inviteToken={inviteToken}
+        onClose={() => {
+          setAuthOpen(false);
+          setAuthInitialMode('cloud');
+        }}
         onAuthSuccess={handleAuthSuccess}
+        onCloudAuthSuccess={() => {
+          setConfigVersion((v) => v + 1);
+          loadOverview(allSports);
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
       />
     </div>

@@ -318,4 +318,91 @@ export interface CoachDashboardResponse {
     avgPaceSecKm: number | null;
     avgHr: number | null;
   } | null;
+  crossApp?: CrossAppContextSummary | null;
+}
+
+export interface CrossAppLoadEvent {
+  id?: string;
+  sourceApp?: 'fieldwork' | 'biegatak';
+  source_app?: 'fieldwork' | 'biegatak';
+  externalEventId?: string;
+  external_event_id?: string;
+  occurredAt?: string;
+  occurred_at?: string;
+  localDate?: string;
+  local_date?: string;
+  durationMin?: number;
+  duration_min?: number;
+  modality: string;
+  rpe: number | null;
+  loadScore?: number;
+  load_score?: number;
+  lowerBodyLoad?: number;
+  lower_body_load?: number;
+  upperBodyLoad?: number;
+  upper_body_load?: number;
+  fingerLoad?: number;
+  finger_load?: number;
+  cardioLoad?: number;
+  cardio_load?: number;
+  distanceKm?: number | null;
+  distance_km?: number | null;
+  elevationGainM?: number | null;
+  elevation_gain_m?: number | null;
+  soreness?: Record<string, number>;
+  summary?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CrossAppPeerNote {
+  id: string;
+  from_app: 'fieldwork' | 'biegatak';
+  to_app: 'fieldwork' | 'biegatak';
+  category:
+    | 'fatigue_warning'
+    | 'volume_adjustment'
+    | 'injury_caution'
+    | 'schedule_conflict'
+    | 'recovery_clear'
+    | 'goal_alignment';
+  priority: 'low' | 'medium' | 'high';
+  message: string;
+  context_json?: Record<string, unknown>;
+  dedupe_key?: string | null;
+  created_at: string;
+  expires_at: string;
+  acknowledged_at?: string | null;
+}
+
+export interface CrossAppContextSummary {
+  app: 'fieldwork' | 'biegatak';
+  peerApp?: 'fieldwork' | 'biegatak';
+  days?: number;
+  generatedAt?: string;
+  recentLoad: CrossAppLoadEvent[];
+  peerLoad?: CrossAppLoadEvent[];
+  rollups?: {
+    window48h: {
+      lowerBodyLoad: number;
+      upperBodyLoad: number;
+      fingerLoad: number;
+      cardioLoad: number;
+      totalLoadScore: number;
+      sessionCount: number;
+    };
+    window7d: {
+      lowerBodyLoad: number;
+      upperBodyLoad: number;
+      fingerLoad: number;
+      cardioLoad: number;
+      totalLoadScore: number;
+      sessionCount: number;
+    };
+    hardRunWithin48h: boolean;
+    heavyLegsWithin48h: boolean;
+    fingerLoadWithin48h: boolean;
+    highlights: string[];
+  };
+  activePeerNotes: CrossAppPeerNote[];
+  recentSentNotes?: CrossAppPeerNote[];
 }

@@ -14,8 +14,10 @@ import type {
   ShoeLedgerReport,
 } from '../types/coach';
 import { loadRuntimeConfig } from '../lib/runtimeConfig';
+import { cloudSync, getCachedCrossAppContext } from '../lib/cloudSync';
+import { applyCrossAppToReadiness } from '../lib/crossAppCoach';
 import { getSnapshotState, SNAPSHOT_COACH_PROFILE } from './snapshotDataset';
-import { buildSnapshotPatternAnalysis } from './snapshotPatterns';
+import { buildSnapshotPatternAnalysis, buildSnapshotRunForecastForDate } from './snapshotPatterns';
 
 const COACH_STORE_KEY = 'biegatak.snapshotCoachStore.v1';
 
@@ -26,6 +28,12 @@ interface LocalCoachStore {
   threads: CoachThread[];
   messagesByThread: Record<string, CoachMessage[]>;
   actionsById: Record<string, CoachActionRecord>;
+  shoeOverrides?: {
+    activityOverrides: Record<string, { shoeKey: string; reason: string }>;
+    dateOverrides: Record<string, { shoeKey: string; reason: string }>;
+  };
+  deletedThreadIds?: Record<string, number>;
+  deletedMemoryIds?: Record<string, number>;
   nextMemoryId: number;
   nextMessageId: number;
 }
@@ -194,6 +202,9 @@ function buildInitialStore(): LocalCoachStore {
     threads,
     messagesByThread,
     actionsById,
+    shoeOverrides: { activityOverrides: {}, dateOverrides: {} },
+    deletedThreadIds: {},
+    deletedMemoryIds: {},
     nextMemoryId: 100,
     nextMessageId: 100,
   };
@@ -206,7 +217,7 @@ function loadStore(): LocalCoachStore {
     const raw = window.localStorage.getItem(COACH_STORE_KEY);
     if (!raw) {
       const fresh = buildInitialStore();
-      saveStore(fresh);
+      saveStore(fresh, false);
       return fresh;
     }
     const parsed = JSON.parse(raw) as Partial<LocalCoachStore> | null;
@@ -214,7 +225,6 @@ function loadStore(): LocalCoachStore {
       Boolean(v) && typeof v === 'object' && !Array.isArray(v);
     if (
       !isPlainObj(parsed) ||
-      parsed.todayAnchor !== state.todayIso ||
       !Array.isArray(parsed.threads) ||
       !isPlainObj(parsed.profile) ||
       !isPlainObj(parsed.profile.physiology) ||
@@ -228,19 +238,25 @@ function loadStore(): LocalCoachStore {
       typeof parsed.nextMessageId !== 'number'
     ) {
       const fresh = buildInitialStore();
-      saveStore(fresh);
+      saveStore(fresh, false);
       return fresh;
     }
-    return parsed as unknown as LocalCoachStore;
+    const store = parsed as unknown as LocalCoachStore;
+    if (store.todayAnchor !== state.todayIso) {
+      store.todayAnchor = state.todayIso;
+      saveStore(store, false);
+    }
+    return store;
   } catch {
     return buildInitialStore();
   }
 }
 
-function saveStore(store: LocalCoachStore): void {
+function saveStore(store: LocalCoachStore, scheduleCloud = true): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(COACH_STORE_KEY, JSON.stringify(store));
+    if (scheduleCloud) cloudSync.schedulePush();
   } catch {
     // ignore storage quota failures
   }
@@ -328,7 +344,7 @@ function computeReadiness(): ReadinessSnapshot {
   const todayHrv = latest?.hrv ?? 71;
   const todayRhr = latest?.restingHR ?? 45;
 
-  return {
+  const baseReadiness: ReadinessSnapshot = {
     asOfDate: state.todayIso,
     verdict: acwr > 1.3 ? 'AMBER' : 'GREEN',
     reasons: [
@@ -394,6 +410,7 @@ function computeReadiness(): ReadinessSnapshot {
     },
     recentCrossTraining48h: recent48hCross,
   };
+  return applyCrossAppToReadiness(baseReadiness, getCachedCrossAppContext());
 }
 
 function computeEfficiency(profile: CoachProfile): EfficiencyAndVdotReport {
@@ -541,6 +558,19 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
   const latestRunAct = runs[0] || null;
   const pendingActions = Object.values(store.actionsById).filter((a) => a.status === 'pending');
 
+  const shoesMerged: ShoeLedgerReport = {
+    ...state.shoes,
+    activityOverrides: {
+      ...state.shoes.activityOverrides,
+      ...(store.shoeOverrides?.activityOverrides || {}),
+    },
+    dateOverrides: {
+      ...state.shoes.dateOverrides,
+      ...(store.shoeOverrides?.dateOverrides || {}),
+    },
+  };
+  const crossApp = getCachedCrossAppContext();
+
   return {
     configured,
     activeProvider,
@@ -551,12 +581,13 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
     profile: store.profile,
     readiness,
     efficiency,
-    shoes: state.shoes,
+    shoes: shoesMerged,
     upcomingEvents,
     weather: state.weather,
     memories: store.memories,
     pendingActions,
     todayForecast: patterns.todayForecast,
+    crossApp,
     latestRun: latestRunAct
       ? {
           id: latestRunAct.id,
@@ -599,6 +630,7 @@ export function deleteSnapshotCoachThread(id: string): { ok: boolean } {
   const store = loadStore();
   store.threads = store.threads.filter((t) => t.id !== id);
   delete store.messagesByThread[id];
+  store.deletedThreadIds = { ...(store.deletedThreadIds || {}), [id]: Date.now() };
   saveStore(store);
   return { ok: true };
 }
@@ -639,6 +671,7 @@ export function addSnapshotCoachMemory(category: string, fact: string): {
 export function deleteSnapshotCoachMemory(id: number): { ok: boolean } {
   const store = loadStore();
   store.memories = store.memories.filter((m) => m.id !== id);
+  store.deletedMemoryIds = { ...(store.deletedMemoryIds || {}), [String(id)]: Date.now() };
   saveStore(store);
   return { ok: true };
 }
@@ -698,18 +731,19 @@ export function setSnapshotShoeOverride(payload: {
   reason?: string;
 }): { ok: boolean; shoes: ShoeLedgerReport } {
   const state = getSnapshotState();
+  const store = loadStore();
+  store.shoeOverrides = store.shoeOverrides || { activityOverrides: {}, dateOverrides: {} };
   if (payload.activityId) {
-    state.shoes.activityOverrides[payload.activityId] = {
-      shoeKey: payload.shoeKey,
-      reason: payload.reason || 'Manual override',
-    };
+    const ov = { shoeKey: payload.shoeKey, reason: payload.reason || 'Manual override' };
+    state.shoes.activityOverrides[payload.activityId] = ov;
+    store.shoeOverrides.activityOverrides[payload.activityId] = ov;
   }
   if (payload.date) {
-    state.shoes.dateOverrides[payload.date] = {
-      shoeKey: payload.shoeKey,
-      reason: payload.reason || 'Manual override',
-    };
+    const ov = { shoeKey: payload.shoeKey, reason: payload.reason || 'Manual override' };
+    state.shoes.dateOverrides[payload.date] = ov;
+    store.shoeOverrides.dateOverrides[payload.date] = ov;
   }
+  saveStore(store);
   return { ok: true, shoes: state.shoes };
 }
 
@@ -836,21 +870,208 @@ function buildSnapshotSystemPrompt(dash: CoachDashboardResponse): string {
   const shoesLine = dash.shoes.shoes
     .map((s) => `- ${s.name}: ${s.totalKm}/${s.limitKm} km (${s.use})`)
     .join('\n');
+  const crossNotes = dash.crossApp?.activePeerNotes || [];
+  const crossLine = crossNotes.length
+    ? crossNotes.map((n) => `- [${n.priority.toUpperCase()} ${n.category}] (${n.id}): ${n.message}`).join('\n')
+    : 'No active peer notes from Fieldwork.';
 
   return [
-    'You are Biegatak Scientific Running Coach operating in read-only browser Public Snapshot mode.',
+    'You are Biegatak Scientific Running Coach operating in browser Public Snapshot mode with cross-app Fieldwork coordination.',
     `Athlete: ${dash.profile.athleteName} (${dash.profile.location.name}, VDOT ${dash.efficiency.vdot.current}, LTHR ${dash.profile.physiology.lthr} bpm, Easy HR cap ≤${dash.profile.physiology.easyHrCapBpm} bpm).`,
     `Readiness (${dash.readiness.asOfDate}): ${dash.readiness.verdict} — HRV ${dash.readiness.hrv.todayMs}ms (60d mean ${dash.readiness.hrv.mean60Ms}ms), RHR ${dash.readiness.rhr.todayBpm}bpm, Sleep ${dash.readiness.sleep.lastNightH}h, ACWR ${dash.readiness.load.ewmaAcwrRun}, CTL ${dash.readiness.load.ctl}, ATL ${dash.readiness.load.atl}.`,
     forecastLine,
     `28d Polarization: Easy ${dash.efficiency.zoneDistribution28d.easyPct}% / Grey ${dash.efficiency.zoneDistribution28d.greyPct}% / Hard ${dash.efficiency.zoneDistribution28d.hardPct}%.`,
     'Recent Runs (always cite runs using exact `[Run: id]` markdown syntax so they become clickable 3D links):',
     recentRuns,
+    'Active Fieldwork Cross-App Peer Notes:',
+    crossLine,
     'Shoes:',
     shoesLine,
     'Coach Memories:',
     memoriesLine,
-    'Be concise, quantitative, and practical. Note that live calendar writes require connecting a live backend.',
+    'Use your tools when inspecting fresh telemetry or acknowledging/leaving Fieldwork peer notes. Be concise, quantitative, and practical.',
   ].join('\n\n');
+}
+
+const SNAPSHOT_TOOL_SCHEMAS = [
+  {
+    name: 'get_readiness_and_wellness',
+    description: 'Compute current readiness verdict, HRV/RHR/sleep status, EWMA ACWR, and 48h cross-training load.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_recent_runs',
+    description: 'Fetch recent completed runs with distance, elevation, HR, and compliance.',
+    parameters: {
+      type: 'object',
+      properties: { limit: { type: 'number' } },
+    },
+  },
+  {
+    name: 'get_today_run_forecast',
+    description: 'Get Pattern Lab predicted Flow Index, 80% CI, and phenotype outlook for today or a date.',
+    parameters: {
+      type: 'object',
+      properties: { date: { type: 'string' } },
+    },
+  },
+  {
+    name: 'get_cross_app_context',
+    description: 'Inspect recent 7–14 day Fieldwork strength/climbing load and active peer notes left by the Fieldwork coach.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'acknowledge_peer_coach_note',
+    description: 'Acknowledge an active peer note from Fieldwork once factored into running guidance.',
+    parameters: {
+      type: 'object',
+      properties: { noteId: { type: 'string' } },
+      required: ['noteId'],
+    },
+  },
+  {
+    name: 'leave_peer_coach_note',
+    description: 'Leave a prioritized handoff note for the Fieldwork Strength Coach (e.g. heavy long run or trail climb fatigue warning).',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: {
+          type: 'string',
+          enum: ['fatigue_warning', 'volume_adjustment', 'injury_caution', 'schedule_conflict', 'recovery_clear', 'goal_alignment'],
+        },
+        priority: { type: 'string', enum: ['low', 'medium', 'high'] },
+        message: { type: 'string' },
+        ttlHours: { type: 'number' },
+      },
+      required: ['category', 'priority', 'message'],
+    },
+  },
+  {
+    name: 'save_coach_memory',
+    description: 'Persist a durable coaching fact or constraint.',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: { type: 'string' },
+        fact: { type: 'string' },
+      },
+      required: ['category', 'fact'],
+    },
+  },
+];
+
+async function executeSnapshotTool(name: string, args: Record<string, any>): Promise<{ output: any; summary: string }> {
+  const dash = getSnapshotCoachDashboard();
+  const state = getSnapshotState();
+  switch (name) {
+    case 'get_readiness_and_wellness':
+      return {
+        output: dash.readiness,
+        summary: `${dash.readiness.verdict} readiness (HRV ${dash.readiness.hrv.todayMs}ms, ACWR ${dash.readiness.load.ewmaAcwrRun})`,
+      };
+    case 'get_recent_runs': {
+      const limit = Math.min(12, Math.max(1, Number(args.limit) || 6));
+      const runs = state.activities
+        .filter((a) => a.type === 'Run' || a.type === 'TrailRun')
+        .slice(0, limit)
+        .map((r) => ({
+          id: r.id,
+          date: r.start_date_local.slice(0, 10),
+          name: r.name,
+          distanceKm: Number(((r.distance ?? 0) / 1000).toFixed(2)),
+          elevationGainM: r.total_elevation_gain ?? 0,
+          avgHr: r.average_heartrate ?? null,
+        }));
+      return { output: { runs }, summary: `Loaded ${runs.length} recent runs` };
+    }
+    case 'get_today_run_forecast': {
+      const date = typeof args.date === 'string' && args.date ? args.date : state.todayIso;
+      const res = buildSnapshotRunForecastForDate({ date });
+      return {
+        output: res.forecast,
+        summary: res.forecast
+          ? `Forecast ${date}: Flow ${res.forecast.predictedFlowIndex}/100 (${res.forecast.mostLikelyPhenotype})`
+          : `Forecast for ${date}`,
+      };
+    }
+    case 'get_cross_app_context': {
+      const ctx = getCachedCrossAppContext();
+      return {
+        output: ctx || { available: false, activePeerNotes: [], peerLoad: [] },
+        summary: ctx
+          ? `Cross-app: ${ctx.activePeerNotes?.length || 0} active Fieldwork notes, ${ctx.peerLoad?.length || 0} peer sessions`
+          : 'No synced Fieldwork context cached',
+      };
+    }
+    case 'acknowledge_peer_coach_note': {
+      const noteId = String(args.noteId || '').trim();
+      if (!noteId) return { output: { ok: false }, summary: 'Missing noteId' };
+      await cloudSync.ackPeerNote(noteId);
+      return { output: { ok: true, noteId }, summary: `Acknowledged Fieldwork note ${noteId}` };
+    }
+    case 'leave_peer_coach_note': {
+      const message = String(args.message || '').trim();
+      if (!message) return { output: { ok: false }, summary: 'Missing message' };
+      await cloudSync.createPeerNote({
+        fromApp: 'biegatak',
+        toApp: 'fieldwork',
+        category: String(args.category || 'fatigue_warning'),
+        priority: String(args.priority || 'medium'),
+        message: message.slice(0, 600),
+        ttlHours: Number(args.ttlHours) || 48,
+      });
+      return { output: { ok: true, message }, summary: 'Left handoff note for Fieldwork' };
+    }
+    case 'save_coach_memory': {
+      const res = addSnapshotCoachMemory(String(args.category || 'finding'), String(args.fact || ''));
+      return { output: res, summary: `Saved memory (${res.memory.category})` };
+    }
+    default:
+      return { output: { error: `Unknown tool: ${name}` }, summary: `Unknown tool ${name}` };
+  }
+}
+
+export function buildLocalSnapshotCoachReply(
+  dash: CoachDashboardResponse,
+  routine?: CoachRoutineKey,
+  userPrompt = '',
+): string {
+  const { readiness, efficiency, todayForecast, latestRun, crossApp } = dash;
+  const crossNotes = crossApp?.activePeerNotes || [];
+  const crossLine = crossNotes.length
+    ? `\n\n**Fieldwork Cross-App Note (${crossNotes[0].priority.toUpperCase()}):** ${crossNotes[0].message}`
+    : readiness.recentCrossTraining48h.length > 0
+      ? `\n\n**48h Cross-Training:** ${readiness.recentCrossTraining48h.map((c) => `${c.name} (${c.hoursAgo}h ago)`).join(', ')}.`
+      : '';
+
+  if (routine === 'interference' || /strength|climb|fieldwork|interference/i.test(userPrompt)) {
+    return [
+      `### Cross-Training & Interference Audit (${readiness.asOfDate})`,
+      `- **Readiness Verdict:** \`${readiness.verdict}\` · ACWR \`${readiness.load.ewmaAcwrRun}\` · HRV \`${readiness.hrv.todayMs} ms\`.`,
+      `- **Pattern Lab Signal:** ${efficiency.patternLab.strengthLagHighlight || 'Heavy lower-body strength shows a measurable ~24h lag before rebounding at 48–72h.'}`,
+      `- **Recommendation:** ${readiness.recommendation}${crossLine}`,
+    ].join('\n');
+  }
+
+  if (routine === 'debrief' && latestRun) {
+    return [
+      `### Local Post-Run Debrief — [Run: ${latestRun.id}]`,
+      `- **Session:** ${latestRun.name} — \`${latestRun.distanceKm} km\` in \`${latestRun.movingMin} min\` (avg HR \`${latestRun.avgHr ?? '—'} bpm\`).`,
+      `- **Readiness & Recovery:** \`${readiness.verdict}\` · 28d polarization \`${efficiency.zoneDistribution28d.easyPct}/${efficiency.zoneDistribution28d.greyPct}/${efficiency.zoneDistribution28d.hardPct}\`.`,
+      `- **Next Step:** ${readiness.recommendation}${crossLine}`,
+    ].join('\n');
+  }
+
+  const forecastLine = todayForecast
+    ? `Predicted Flow **${todayForecast.predictedFlowIndex}/100** (${todayForecast.mostLikelyPhenotype}, ${todayForecast.qualitySessionSuitability}).`
+    : 'Pattern Lab baseline active.';
+
+  return [
+    `### Local Coach Briefing (${readiness.asOfDate})`,
+    `- **Readiness:** \`${readiness.verdict}\` — HRV \`${readiness.hrv.todayMs} ms\`, RHR \`${readiness.rhr.todayBpm} bpm\`, Sleep \`${readiness.sleep.lastNightH}h\`, ACWR \`${readiness.load.ewmaAcwrRun}\`.`,
+    `- **Today's Outlook:** ${forecastLine}`,
+    `- **Guidance:** ${readiness.recommendation}${crossLine}`,
+  ].join('\n');
 }
 
 export async function streamSnapshotCoachChat(
@@ -875,13 +1096,6 @@ export async function streamSnapshotCoachChat(
   const model =
     payload.model || (provider === 'deepseek' ? cfg.deepseekModel : cfg.geminiModel);
 
-  if (!apiKey) {
-    onEvent('error', {
-      error: `No ${provider === 'deepseek' ? 'DeepSeek' : 'Google AI Studio'} API key configured. Open Settings to paste a browser-local key or browse the pre-loaded Snapshot threads.`,
-    });
-    return;
-  }
-
   const userPrompt = payload.message?.trim() || buildRoutinePrompt(payload.routine, payload.runId);
   const store = loadStore();
   let threadId = payload.threadId;
@@ -895,7 +1109,6 @@ export async function streamSnapshotCoachChat(
     onEvent('thread_created', newThread);
   }
 
-  // Reload store after possible thread creation
   const currentStore = loadStore();
   const history = currentStore.messagesByThread[threadId] || [];
   const nowIso = new Date().toISOString();
@@ -915,128 +1128,157 @@ export async function streamSnapshotCoachChat(
   saveStore(currentStore);
 
   const dash = getSnapshotCoachDashboard();
+  const toolTraces: CoachToolTraceItem[] = [];
   const snapshotToolTrace: CoachToolTraceItem = {
     name: 'snapshot_telemetry_context',
     args: { asOfDate: dash.readiness.asOfDate },
-    summary: `Grounded in snapshot readiness (${dash.readiness.verdict}), Pattern Lab forecast & recent runs`,
+    summary: `Grounded in readiness (${dash.readiness.verdict}), Pattern Lab & Fieldwork cross-app context`,
   };
+  toolTraces.push(snapshotToolTrace);
   onEvent('tool_start', { name: snapshotToolTrace.name });
   onEvent('tool_done', snapshotToolTrace);
 
-  const systemPrompt = buildSnapshotSystemPrompt(dash);
   let fullReply = '';
+  let usedModel = model;
 
-  const timeoutSig = AbortSignal.timeout(45000);
-  const combinedSignal =
-    signal && typeof (AbortSignal as any).any === 'function'
-      ? (AbortSignal as any).any([signal, timeoutSig])
-      : signal || timeoutSig;
-
-  if (provider === 'deepseek') {
-    const apiMessages = [
-      { role: 'system', content: systemPrompt },
-      ...history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
-      { role: 'user', content: userPrompt },
-    ];
-    const res = await fetch('https://api.deepseek.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: apiMessages,
-        stream: true,
-        temperature: 0.4,
-      }),
-      signal: combinedSignal,
-    });
-    if (!res.ok || !res.body) {
-      const errText = await res.text().catch(() => res.statusText);
-      throw new Error(`DeepSeek API error (${res.status}): ${errText.slice(0, 200)}`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const raw = trimmed.slice(5).trim();
-        if (raw === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(raw);
-          const delta = parsed?.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string' && delta.length > 0) {
-            fullReply += delta;
-            onEvent('delta', { text: delta });
-          }
-        } catch {
-          // ignore partial SSE chunk
-        }
-      }
-    }
+  if (!apiKey) {
+    usedModel = 'local-coach';
+    fullReply = buildLocalSnapshotCoachReply(dash, payload.routine, userPrompt);
+    onEvent('delta', { text: fullReply });
   } else {
-    const contents = [
-      ...history.slice(-8).map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      })),
-      { role: 'user', parts: [{ text: userPrompt }] },
-    ];
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: { temperature: 0.4 },
-      }),
-      signal: combinedSignal,
-    });
-    if (!res.ok || !res.body) {
-      const errText = await res.text().catch(() => res.statusText);
-      throw new Error(`Google AI Studio error (${res.status}): ${errText.slice(0, 200)}`);
-    }
+    const systemPrompt = buildSnapshotSystemPrompt(dash);
+    const timeoutSig = AbortSignal.timeout(45000);
+    const combinedSignal =
+      signal && typeof (AbortSignal as any).any === 'function'
+        ? (AbortSignal as any).any([signal, timeoutSig])
+        : signal || timeoutSig;
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const raw = trimmed.slice(5).trim();
-        try {
-          const parsed = JSON.parse(raw);
-          const parts = parsed?.candidates?.[0]?.content?.parts;
-          if (Array.isArray(parts)) {
-            for (const part of parts) {
-              if (typeof part?.text === 'string' && part.text.length > 0) {
-                fullReply += part.text;
-                onEvent('delta', { text: part.text });
-              }
-            }
+    try {
+      if (provider === 'deepseek') {
+        const apiMessages: any[] = [
+          { role: 'system', content: systemPrompt },
+          ...history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+          { role: 'user', content: userPrompt },
+        ];
+        const openAiTools = SNAPSHOT_TOOL_SCHEMAS.map((t) => ({ type: 'function', function: t }));
+
+        for (let round = 0; round < 4; round++) {
+          const res = await fetch('https://api.deepseek.com/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model,
+              messages: apiMessages,
+              tools: openAiTools,
+              stream: false,
+              temperature: 0.4,
+            }),
+            signal: combinedSignal,
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => res.statusText);
+            throw new Error(`DeepSeek API error (${res.status}): ${errText.slice(0, 200)}`);
           }
-        } catch {
-          // ignore partial SSE chunk
+          const json = (await res.json()) as any;
+          const msg = json?.choices?.[0]?.message || {};
+          const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+          if (calls.length === 0) {
+            fullReply = String(msg.content || '').trim();
+            if (fullReply) onEvent('delta', { text: fullReply });
+            break;
+          }
+          apiMessages.push({
+            role: 'assistant',
+            content: msg.content || '',
+            tool_calls: calls,
+          });
+          for (const tc of calls) {
+            const fnName = tc?.function?.name || '';
+            let parsedArgs: Record<string, any> = {};
+            try {
+              parsedArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+            } catch {
+              parsedArgs = {};
+            }
+            onEvent('tool_start', { name: fnName, args: parsedArgs });
+            const tRes = await executeSnapshotTool(fnName, parsedArgs);
+            const trace: CoachToolTraceItem = { name: fnName, args: parsedArgs, summary: tRes.summary };
+            toolTraces.push(trace);
+            onEvent('tool_done', trace);
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id || `call_${round}_${fnName}`,
+              content: JSON.stringify(tRes.output),
+            });
+          }
+        }
+      } else {
+        const contents: any[] = [
+          ...history.slice(-8).map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+          { role: 'user', parts: [{ text: userPrompt }] },
+        ];
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        for (let round = 0; round < 4; round++) {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents,
+              tools: [{ functionDeclarations: SNAPSHOT_TOOL_SCHEMAS }],
+              generationConfig: { temperature: 0.4 },
+            }),
+            signal: combinedSignal,
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => res.statusText);
+            throw new Error(`Google AI Studio error (${res.status}): ${errText.slice(0, 200)}`);
+          }
+          const json = (await res.json()) as any;
+          const parts = json?.candidates?.[0]?.content?.parts || [];
+          const calls = parts.filter((p: any) => p?.functionCall?.name);
+          const textPart = parts
+            .filter((p: any) => typeof p?.text === 'string')
+            .map((p: any) => p.text)
+            .join('');
+
+          if (calls.length === 0) {
+            fullReply = textPart.trim();
+            if (fullReply) onEvent('delta', { text: fullReply });
+            break;
+          }
+
+          contents.push({ role: 'model', parts });
+          const respParts: any[] = [];
+          for (const c of calls) {
+            const fnName = c.functionCall.name;
+            const parsedArgs = c.functionCall.args || {};
+            onEvent('tool_start', { name: fnName, args: parsedArgs });
+            const tRes = await executeSnapshotTool(fnName, parsedArgs);
+            const trace: CoachToolTraceItem = { name: fnName, args: parsedArgs, summary: tRes.summary };
+            toolTraces.push(trace);
+            onEvent('tool_done', trace);
+            respParts.push({
+              functionResponse: { name: fnName, response: { result: tRes.output } },
+            });
+          }
+          contents.push({ role: 'user', parts: respParts });
         }
       }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err;
+      usedModel = 'local-coach';
+      fullReply = buildLocalSnapshotCoachReply(dash, payload.routine, userPrompt);
+      onEvent('delta', { text: fullReply });
     }
   }
 
@@ -1046,9 +1288,9 @@ export async function streamSnapshotCoachChat(
     threadId,
     role: 'assistant',
     content: fullReply || '(No text returned by model.)',
-    toolTrace: [snapshotToolTrace],
+    toolTrace: toolTraces,
     actionIds: [],
-    model,
+    model: usedModel,
     createdAt: new Date().toISOString(),
   };
   finalStore.messagesByThread[threadId] = [

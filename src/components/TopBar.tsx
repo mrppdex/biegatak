@@ -15,10 +15,13 @@ import {
 } from 'lucide-react';
 import type { AthleteSummary, UnitSystem } from '../types/intervals';
 import type { AuthUser } from '../types/auth';
+import type { CloudSyncStatus, CloudUser } from '../lib/cloudSync';
 
 interface TopBarProps {
   athlete: AthleteSummary | null;
   currentUser: AuthUser | null;
+  cloudUser?: CloudUser | null;
+  cloudSyncState?: CloudSyncStatus['state'];
   activePage: 'command' | 'patterns' | 'coach' | 'run' | 'admin';
   activeRunName?: string | null;
   backLabel?: string;
@@ -43,6 +46,8 @@ interface TopBarProps {
 export function TopBar({
   athlete,
   currentUser,
+  cloudUser,
+  cloudSyncState,
   activePage,
   activeRunName,
   backLabel = 'Back',
@@ -343,6 +348,18 @@ export function TopBar({
                       Athlete: {athlete.name}
                     </div>
                   )}
+                  {cloudUser ? (
+                    <button
+                      type="button"
+                      className="btn site-nav-btn"
+                      onClick={() => {
+                        closeMenu();
+                        onOpenAuth();
+                      }}
+                    >
+                      <span>Cloud: {cloudUser.email} ({cloudSyncState || 'synced'})</span>
+                    </button>
+                  ) : null}
                   {currentUser ? (
                     <button
                       type="button"

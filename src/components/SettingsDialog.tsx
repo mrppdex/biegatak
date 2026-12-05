@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, testLiveBackendConnection } from '../lib/api';
+import { cloudSync } from '../lib/cloudSync';
 import {
   getEffectiveBackendUrl,
   loadRuntimeConfig,
@@ -266,6 +267,18 @@ export function SettingsDialog({
         deepseekApiKey: deepseekApiKey.trim() || undefined,
         deepseekModel: savedCfg.deepseekModel,
       });
+
+      if (cloudSync.getStatus().user) {
+        const secretsToPush: Record<string, string | null> = {};
+        if (deepseekApiKey.trim()) secretsToPush.deepseek_api_key = deepseekApiKey.trim();
+        if (geminiApiKey.trim()) secretsToPush.gemini_api_key = geminiApiKey.trim();
+        if (maptilerKey.trim()) secretsToPush.maptiler_key = maptilerKey.trim();
+        if (backendToken.trim()) secretsToPush.biegatak_backend_token = backendToken.trim();
+        if (Object.keys(secretsToPush).length > 0) {
+          await cloudSync.pushSecrets(secretsToPush).catch(() => {});
+        }
+        cloudSync.schedulePush(200);
+      }
 
       setApiKey('');
       if (geminiApiKey.trim()) {
