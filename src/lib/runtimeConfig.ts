@@ -15,6 +15,30 @@ export interface RuntimeConfig {
 }
 
 export const RUNTIME_CONFIG_KEY = 'biegatak.runtimeConfig.v1';
+export const LOCAL_CONFIG_UPDATED_AT_KEY = 'paweldos.biegatakUpdatedAt';
+
+export function getLocalConfigUpdatedAt(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const n = Number(window.localStorage.getItem(LOCAL_CONFIG_UPDATED_AT_KEY) || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setLocalConfigUpdatedAt(ts: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (ts > 0) {
+      window.localStorage.setItem(LOCAL_CONFIG_UPDATED_AT_KEY, String(Math.floor(ts)));
+    } else {
+      window.localStorage.removeItem(LOCAL_CONFIG_UPDATED_AT_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   mode: 'snapshot',
@@ -149,7 +173,10 @@ export function loadRuntimeConfig(): RuntimeConfig {
   }
 }
 
-export function saveRuntimeConfig(patch: Partial<RuntimeConfig>): RuntimeConfig {
+export function saveRuntimeConfig(
+  patch: Partial<RuntimeConfig>,
+  opts?: { silentTimestamp?: boolean }
+): RuntimeConfig {
   const current = loadRuntimeConfig();
   const nextBackend =
     patch.backendUrl !== undefined
@@ -193,11 +220,14 @@ export function saveRuntimeConfig(patch: Partial<RuntimeConfig>): RuntimeConfig 
 
   if (typeof window !== 'undefined') {
     window.localStorage.setItem(RUNTIME_CONFIG_KEY, JSON.stringify(merged));
+    if (!opts?.silentTimestamp) {
+      setLocalConfigUpdatedAt(Date.now());
+    }
   }
   return merged;
 }
 
-export function resetToSnapshotMode(): RuntimeConfig {
+export function resetToSnapshotMode(opts?: { silentTimestamp?: boolean }): RuntimeConfig {
   const current = loadRuntimeConfig();
   const next: RuntimeConfig = {
     ...current,
@@ -206,11 +236,14 @@ export function resetToSnapshotMode(): RuntimeConfig {
   };
   if (typeof window !== 'undefined') {
     window.localStorage.setItem(RUNTIME_CONFIG_KEY, JSON.stringify(next));
+    if (!opts?.silentTimestamp) {
+      setLocalConfigUpdatedAt(Date.now());
+    }
   }
   return next;
 }
 
-export function clearBackendSession(): RuntimeConfig {
+export function clearBackendSession(opts?: { silentTimestamp?: boolean }): RuntimeConfig {
   const current = loadRuntimeConfig();
   const next: RuntimeConfig = {
     ...current,
@@ -220,6 +253,9 @@ export function clearBackendSession(): RuntimeConfig {
   };
   if (typeof window !== 'undefined') {
     window.localStorage.setItem(RUNTIME_CONFIG_KEY, JSON.stringify(next));
+    if (!opts?.silentTimestamp) {
+      setLocalConfigUpdatedAt(Date.now());
+    }
   }
   return next;
 }

@@ -3,15 +3,17 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Cloud,
   KeyRound,
   LogIn,
   RefreshCw,
+  Server,
   ShieldCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import { api, LiveApiError } from '../lib/api';
-import { cloudSync, type CloudIdentityCapabilities } from '../lib/cloudSync';
+import { cloudSync, type CloudIdentityCapabilities, type CloudSyncStatus } from '../lib/cloudSync';
 import {
   getEffectiveBackendUrl,
   loadRuntimeConfig,
@@ -20,15 +22,19 @@ import {
 import type { AuthUser, BootstrapStatusResponse } from '../types/auth';
 
 type AuthTab = 'login' | 'register' | 'reset' | 'setup';
-type AuthScope = 'cloud' | 'live';
 
 interface AuthDialogProps {
   open: boolean;
   initialMode?: 'cloud' | 'invite' | 'recovery' | 'live';
   inviteToken?: string;
+  cloudStatus: CloudSyncStatus;
+  currentUser: AuthUser | null;
+  intervalsConfigured?: boolean;
   onClose: () => void;
   onAuthSuccess: (user: AuthUser) => void;
   onCloudAuthSuccess?: () => void;
+  onMasterSignOut: () => Promise<void>;
+  onDisconnectLiveBackend: () => Promise<void>;
   onOpenSettings: () => void;
 }
 
@@ -36,14 +42,19 @@ export function AuthDialog({
   open,
   initialMode = 'cloud',
   inviteToken = '',
+  cloudStatus,
+  currentUser,
+  intervalsConfigured = true,
   onClose,
   onAuthSuccess,
   onCloudAuthSuccess,
+  onMasterSignOut,
+  onDisconnectLiveBackend,
   onOpenSettings,
 }: AuthDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  const [scope, setScope] = useState<AuthScope>(initialMode === 'live' ? 'live' : 'cloud');
+  const [standaloneLive, setStandaloneLive] = useState(initialMode === 'live');
   const [cloudCaps, setCloudCaps] = useState<CloudIdentityCapabilities>({
     available: false,
     disableSignup: true,
@@ -52,7 +63,6 @@ export function AuthDialog({
   const [cloudMode, setCloudMode] = useState<'signin' | 'forgot' | 'invite' | 'recovery'>(
     initialMode === 'invite' ? 'invite' : initialMode === 'recovery' ? 'recovery' : 'signin',
   );
-  const [cloudUser, setCloudUser] = useState(() => cloudSync.getStatus().user);
   const [tab, setTab] = useState<AuthTab>('login');
   const [backendUrl, setBackendUrl] = useState(() => getEffectiveBackendUrl());
   const [bootstrap, setBootstrap] = useState<BootstrapStatusResponse | null>(null);
@@ -70,6 +80,8 @@ export function AuthDialog({
     kind: 'ok' | 'error' | 'pending';
     text: string;
   } | null>(null);
+
+  const cloudUser = cloudStatus.user;
 
   const checkBootstrap = async (targetUrl: string) => {
     const trimmed = targetUrl.trim();
@@ -101,24 +113,26 @@ export function AuthDialog({
 
     if (open) {
       if (!dialog.open) dialog.showModal();
-      setScope(initialMode === 'live' ? 'live' : 'cloud');
+      setStandaloneLive(!cloudStatus.user && initialMode === 'live');
       setCloudMode(
         initialMode === 'invite' ? 'invite' : initialMode === 'recovery' ? 'recovery' : 'signin',
       );
-      setCloudUser(cloudSync.getStatus().user);
       void cloudSync.getCapabilities().then((caps) => setCloudCaps(caps));
       const effective = getEffectiveBackendUrl(loadRuntimeConfig());
       setBackendUrl(effective);
       setNotice(null);
       setPassword('');
       setConfirmPassword('');
-      if (effective && initialMode === 'live') {
-        checkBootstrap(effective);
+      if (cloudStatus.user && !currentUser) {
+        setEmail((prev) => prev || cloudStatus.user?.email || '');
+      }
+      if (effective && ((cloudStatus.user && !currentUser) || (!cloudStatus.user && initialMode === 'live'))) {
+        void checkBootstrap(effective);
       }
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, initialMode]);
+  }, [open, initialMode, cloudStatus.user, currentUser]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -161,7 +175,7 @@ export function AuthDialog({
     setNotice(null);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleLiveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
 
@@ -179,6 +193,11 @@ export function AuthDialog({
       if (tab === 'login') {
         const res = await api.login({ email, password }, targetUrl);
         saveRuntimeConfig({
+          mode: 'live',
+          backendUrl: targetUrl,
+          backendToken: res.token,
+        });
+        await cloudSync.syncLiveBackendCredentials({
           mode: 'live',
           backendUrl: targetUrl,
           backendToken: res.token,
@@ -223,9 +242,14 @@ export function AuthDialog({
         }
         const res = await api.setupAdmin(
           { setupToken, email, displayName, password },
-          targetUrl
+          targetUrl,
         );
         saveRuntimeConfig({
+          mode: 'live',
+          backendUrl: targetUrl,
+          backendToken: res.token,
+        });
+        await cloudSync.syncLiveBackendCredentials({
           mode: 'live',
           backendUrl: targetUrl,
           backendToken: res.token,
@@ -250,6 +274,296 @@ export function AuthDialog({
     }
   };
 
+  const renderLiveBackendForm = () => (
+    <form
+      onSubmit={handleLiveSubmit}
+      style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}
+    >
+      <div className="toolbar-group" style={{ width: '100%' }}>
+        <button
+          type="button"
+          className="toolbar-btn"
+          style={{ flex: '1 1 85px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+          aria-pressed={tab === 'login'}
+          onClick={() => handleTabChange('login')}
+        >
+          <LogIn size={13} aria-hidden="true" />
+          Sign In
+        </button>
+        <button
+          type="button"
+          className="toolbar-btn"
+          style={{ flex: '1 1 85px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+          aria-pressed={tab === 'register'}
+          onClick={() => handleTabChange('register')}
+        >
+          <UserPlus size={13} aria-hidden="true" />
+          Register
+        </button>
+        <button
+          type="button"
+          className="toolbar-btn"
+          style={{ flex: '1 1 85px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+          aria-pressed={tab === 'reset'}
+          onClick={() => handleTabChange('reset')}
+        >
+          <KeyRound size={13} aria-hidden="true" />
+          Reset
+        </button>
+        {bootstrap?.needsAdminSetup && (
+          <button
+            type="button"
+            className="toolbar-btn"
+            style={{ flex: '1 1 100px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+            aria-pressed={tab === 'setup'}
+            onClick={() => handleTabChange('setup')}
+          >
+            <ShieldCheck size={13} aria-hidden="true" />
+            Admin Setup
+          </button>
+        )}
+      </div>
+
+      {!getEffectiveBackendUrl() && (
+        <div className="form-field">
+          <label htmlFor="auth-backend-url">Live Backend URL</label>
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <input
+              id="auth-backend-url"
+              type="url"
+              value={backendUrl}
+              onChange={(e) => setBackendUrl(e.target.value)}
+              placeholder="https://www.pawelpiela.com/biegatak-api"
+              required
+              style={{ flex: 1 }}
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => checkBootstrap(backendUrl)}
+              disabled={checkingBackend || !backendUrl.trim()}
+            >
+              {checkingBackend ? <RefreshCw size={13} className="spin" /> : 'Check'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {tab === 'setup' && (
+        <div
+          style={{
+            padding: '0.65rem 0.85rem',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--accent-cobalt-soft)',
+            border: '1px solid rgba(56,189,248,0.3)',
+            fontSize: '0.78rem',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          Claim the administrator account for this server. Your existing telemetry database will remain bound to this admin account.
+        </div>
+      )}
+
+      {tab === 'setup' && bootstrap?.requiresSetupToken && (
+        <div className="form-field">
+          <label htmlFor="auth-setup-token">Server Setup Token (BIEGATAK_API_TOKEN)</label>
+          <input
+            id="auth-setup-token"
+            type="password"
+            value={setupToken}
+            onChange={(e) => setSetupToken(e.target.value)}
+            placeholder="Paste BIEGATAK_API_TOKEN from your VM .env"
+            required
+            autoComplete="off"
+          />
+        </div>
+      )}
+
+      {(tab === 'register' || tab === 'setup') && (
+        <div className="form-field">
+          <label htmlFor="auth-display-name">Display Name</label>
+          <input
+            id="auth-display-name"
+            type="text"
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder="Your name"
+            required
+            minLength={2}
+            maxLength={80}
+            autoComplete="name"
+          />
+        </div>
+      )}
+
+      <div className="form-field">
+        <label htmlFor="auth-email">Email</label>
+        <input
+          id="auth-email"
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          placeholder="runner@example.com"
+          required
+          autoComplete="email"
+        />
+      </div>
+
+      {tab === 'reset' && (
+        <div className="form-field">
+          <label htmlFor="auth-reset-code">One-Time Reset Code (from Admin)</label>
+          <input
+            id="auth-reset-code"
+            type="text"
+            value={resetCode}
+            onChange={(e) => setResetCode(e.target.value.toUpperCase())}
+            placeholder="XXXX-XXXX-XXXX"
+            required
+            autoComplete="off"
+            className="mono"
+          />
+        </div>
+      )}
+
+      <div className="form-field">
+        <label htmlFor="auth-password">
+          {tab === 'reset' ? 'New Password (min 8 chars)' : 'Password'}
+        </label>
+        <input
+          id="auth-password"
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder={tab === 'login' ? 'Enter password' : 'At least 8 characters'}
+          required
+          minLength={tab === 'login' ? 1 : 8}
+          autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
+        />
+      </div>
+
+      {(tab === 'register' || tab === 'reset' || tab === 'setup') && (
+        <div className="form-field">
+          <label htmlFor="auth-confirm-password">Confirm Password</label>
+          <input
+            id="auth-confirm-password"
+            type="password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="Repeat password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+          />
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role={notice.kind === 'error' ? 'alert' : 'status'}
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: '0.55rem',
+            padding: '0.65rem 0.8rem',
+            borderRadius: 'var(--radius-sm)',
+            fontSize: '0.8rem',
+            background:
+              notice.kind === 'error'
+                ? 'var(--accent-crimson-soft)'
+                : notice.kind === 'pending'
+                ? 'var(--accent-amber-soft)'
+                : 'var(--accent-mint-soft)',
+            border: `1px solid ${
+              notice.kind === 'error'
+                ? 'rgba(244,63,94,0.35)'
+                : notice.kind === 'pending'
+                ? 'rgba(245,176,65,0.35)'
+                : 'rgba(45,212,160,0.35)'
+            }`,
+          }}
+        >
+          {notice.kind === 'error' ? (
+            <AlertTriangle size={16} color="var(--accent-crimson)" style={{ flexShrink: 0, marginTop: 2 }} />
+          ) : notice.kind === 'pending' ? (
+            <Clock size={16} color="var(--accent-amber)" style={{ flexShrink: 0, marginTop: 2 }} />
+          ) : (
+            <CheckCircle2 size={16} color="var(--accent-mint)" style={{ flexShrink: 0, marginTop: 2 }} />
+          )}
+          <span>{notice.text}</span>
+        </div>
+      )}
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.5rem',
+          paddingTop: '0.15rem',
+        }}
+      >
+        <button
+          type="button"
+          className="btn btn-ghost"
+          style={{ fontSize: '0.74rem' }}
+          onClick={() => {
+            dialogRef.current?.close();
+            onOpenSettings();
+          }}
+        >
+          Backend Settings
+        </button>
+
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          {!cloudUser && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => dialogRef.current?.close()}
+            >
+              Cancel
+            </button>
+          )}
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? <RefreshCw size={14} className="spin" /> : null}
+            {tab === 'login'
+              ? 'Connect Live Backend'
+              : tab === 'register'
+              ? 'Request Access'
+              : tab === 'reset'
+              ? 'Update Password'
+              : 'Create Admin & Connect'}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+
+  const heading = cloudUser
+    ? 'Account & Live Backend'
+    : standaloneLive
+    ? tab === 'login'
+      ? 'Standalone Live Backend'
+      : tab === 'register'
+      ? 'Request Backend Access'
+      : tab === 'reset'
+      ? 'Reset Backend Password'
+      : 'Initial Admin Setup'
+    : cloudMode === 'invite'
+    ? 'Accept Invitation'
+    : cloudMode === 'recovery'
+    ? 'Set New Password'
+    : cloudMode === 'forgot'
+    ? 'Reset Cloud Password'
+    : 'Sign In to BiegaTak';
+
+  const eyebrow = cloudUser
+    ? 'PAWEL-DOS Master Account'
+    : standaloneLive
+    ? 'Standalone Live Backend (No Cloud Sync)'
+    : 'Master Account · Fieldwork + BiegaTak';
+
   return (
     <dialog
       ref={dialogRef}
@@ -267,25 +581,9 @@ export function AuthDialog({
         }}
       >
         <div>
-          <span className="card-eyebrow">
-            {scope === 'cloud' ? 'PAWEL-DOS Cloud Sync (Netlify Identity)' : 'Live Backend Account'}
-          </span>
+          <span className="card-eyebrow">{eyebrow}</span>
           <h1 id="auth-dialog-title" className="card-title" style={{ marginTop: 2 }}>
-            {scope === 'cloud'
-              ? cloudUser
-                ? 'Cloud Sync Connected'
-                : cloudMode === 'invite'
-                ? 'Accept Invitation'
-                : cloudMode === 'recovery'
-                ? 'Set New Password'
-                : 'Sign In to Cloud Sync'
-              : tab === 'login'
-              ? 'Sign In to Biegatak'
-              : tab === 'register'
-              ? 'Request Account Access'
-              : tab === 'reset'
-              ? 'Reset Password'
-              : 'Initial Admin Setup'}
+            {heading}
           </h1>
         </div>
         <button
@@ -298,451 +596,323 @@ export function AuthDialog({
         </button>
       </div>
 
-      <div style={{ padding: '0.85rem 1.2rem 0', display: 'flex', gap: 8 }}>
-        <button
-          type="button"
-          className="toolbar-btn"
-          style={{ flex: 1 }}
-          aria-pressed={scope === 'cloud'}
-          onClick={() => {
-            setScope('cloud');
-            setNotice(null);
-          }}
-        >
-          Cloud Sync (Fieldwork + BiegaTak)
-        </button>
-        <button
-          type="button"
-          className="toolbar-btn"
-          style={{ flex: 1 }}
-          aria-pressed={scope === 'live'}
-          onClick={() => {
-            setScope('live');
-            setNotice(null);
-            if (backendUrl) void checkBootstrap(backendUrl);
-          }}
-        >
-          Live Backend (Intervals.icu)
-        </button>
-      </div>
-
-      {scope === 'cloud' ? (
-        <div style={{ padding: '1.15rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
-          {cloudUser ? (
-            <>
-              <div className="mono" style={{ fontSize: '0.8rem' }}>
-                Signed in as <strong>{cloudUser.email}</strong>
+      {cloudUser ? (
+        <div style={{ padding: '1.1rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Card 1: Master Cloud Account */}
+          <section
+            style={{
+              padding: '0.9rem 1rem',
+              borderRadius: 'var(--radius-md)',
+              background: 'var(--bg-elevated)',
+              border: '1px solid var(--border-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <Cloud size={16} color="var(--accent-mint)" aria-hidden="true" />
+                <strong style={{ fontSize: '0.88rem' }}>Master Cloud Account</strong>
               </div>
-              <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                Your BiegaTak settings, coach threads, encrypted DeepSeek API key, and Fieldwork cross-app notes sync automatically.
-              </p>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={async () => {
+              <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                {cloudStatus.state}
+                {cloudStatus.revision > 0 ? ` · rev ${cloudStatus.revision}` : ''}
+              </span>
+            </div>
+            <div className="mono" style={{ fontSize: '0.78rem' }}>
+              {cloudUser.email}
+            </div>
+            <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+              Syncs your Fieldwork &amp; BiegaTak settings, encrypted API keys, coach threads, and Live Backend connection across devices.
+            </p>
+            {cloudStatus.error && (
+              <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--accent-crimson)' }}>
+                {cloudStatus.error}
+              </div>
+            )}
+            {notice && currentUser && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: '0.74rem',
+                  color: notice.kind === 'error' ? 'var(--accent-crimson)' : 'var(--accent-mint)',
+                }}
+              >
+                {notice.text}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: '0.15rem' }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={async () => {
+                  setSubmitting(true);
+                  try {
                     await cloudSync.syncNow('push');
                     onCloudAuthSuccess?.();
                     setNotice({ kind: 'ok', text: 'Cloud sync complete.' });
-                  }}
-                >
-                  Sync Now
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={async () => {
-                    await cloudSync.signOut(true);
-                    setCloudUser(null);
-                    onCloudAuthSuccess?.();
-                    dialogRef.current?.close();
-                  }}
-                >
-                  Sign Out
-                </button>
-              </div>
-            </>
-          ) : (
-            <form
-              style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}
-              onSubmit={async (e) => {
-                e.preventDefault();
-                setNotice(null);
-                setSubmitting(true);
-                try {
-                  if (cloudMode === 'invite' && inviteToken) {
-                    const u = await cloudSync.acceptInvite(inviteToken, password);
-                    setCloudUser(u);
-                    onCloudAuthSuccess?.();
-                    dialogRef.current?.close();
-                  } else if (cloudMode === 'recovery') {
-                    await cloudSync.completeRecoveryPassword(password);
-                    onCloudAuthSuccess?.();
-                    dialogRef.current?.close();
-                  } else if (cloudMode === 'forgot') {
-                    await cloudSync.requestPasswordRecovery(email.trim());
-                    setNotice({ kind: 'ok', text: 'Recovery email sent if that address exists.' });
-                  } else {
-                    const u = await cloudSync.login(email.trim(), password);
-                    setCloudUser(u);
-                    onCloudAuthSuccess?.();
-                    dialogRef.current?.close();
+                  } finally {
+                    setSubmitting(false);
                   }
-                } catch (err: any) {
-                  setNotice({ kind: 'error', text: err?.message || 'Cloud authentication failed.' });
-                } finally {
-                  setSubmitting(false);
-                }
-              }}
-            >
-              {cloudCaps.providers.length > 0 && cloudMode === 'signin' && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {cloudCaps.providers.map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className="btn"
-                      onClick={() => cloudSync.oauthLogin(p)}
-                    >
-                      Sign in with {p}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {cloudMode !== 'invite' && cloudMode !== 'recovery' && (
-                <div>
-                  <label htmlFor="cloud-auth-email" className="mono" style={{ fontSize: '0.72rem' }}>
-                    Email
-                  </label>
-                  <input
-                    id="cloud-auth-email"
-                    type="email"
-                    autoComplete="username"
-                    spellCheck={false}
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-              )}
-              {cloudMode !== 'forgot' && (
-                <div>
-                  <label htmlFor="cloud-auth-pw" className="mono" style={{ fontSize: '0.72rem' }}>
-                    {cloudMode === 'invite' || cloudMode === 'recovery' ? 'New Password' : 'Password'}
-                  </label>
-                  <input
-                    id="cloud-auth-pw"
-                    type="password"
-                    autoComplete={cloudMode === 'signin' ? 'current-password' : 'new-password'}
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-              )}
-              {notice && (
-                <div className="mono" style={{ fontSize: '0.76rem', color: notice.kind === 'error' ? 'var(--accent-hot)' : 'var(--accent-hit)' }}>
-                  {notice.text}
-                </div>
-              )}
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button type="submit" className="btn btn-primary" disabled={submitting}>
-                  {cloudMode === 'forgot'
-                    ? 'Send Reset Link'
-                    : cloudMode === 'invite'
-                    ? 'Activate Account'
-                    : cloudMode === 'recovery'
-                    ? 'Update Password'
-                    : 'Sign In'}
-                </button>
-                {cloudMode === 'signin' && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => setCloudMode('forgot')}
-                  >
-                    Forgot Password
-                  </button>
-                )}
-                {cloudMode === 'forgot' && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => setCloudMode('signin')}
-                  >
-                    Back to Sign In
-                  </button>
-                )}
-              </div>
-            </form>
-          )}
-        </div>
-      ) : (
-      <form
-        onSubmit={handleSubmit}
-        style={{ padding: '1.15rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.95rem' }}
-      >
-        {/* Tab Switcher */}
-        <div className="toolbar-group" style={{ width: '100%' }}>
-          <button
-            type="button"
-            className="toolbar-btn"
-            style={{ flex: '1 1 95px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
-            aria-pressed={tab === 'login'}
-            onClick={() => handleTabChange('login')}
-          >
-            <LogIn size={13} aria-hidden="true" />
-            Sign In
-          </button>
-          <button
-            type="button"
-            className="toolbar-btn"
-            style={{ flex: '1 1 95px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
-            aria-pressed={tab === 'register'}
-            onClick={() => handleTabChange('register')}
-          >
-            <UserPlus size={13} aria-hidden="true" />
-            Register
-          </button>
-          <button
-            type="button"
-            className="toolbar-btn"
-            style={{ flex: '1 1 95px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
-            aria-pressed={tab === 'reset'}
-            onClick={() => handleTabChange('reset')}
-          >
-            <KeyRound size={13} aria-hidden="true" />
-            Reset
-          </button>
-          {bootstrap?.needsAdminSetup && (
-            <button
-              type="button"
-              className="toolbar-btn"
-              style={{ flex: '1 1 110px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
-              aria-pressed={tab === 'setup'}
-              onClick={() => handleTabChange('setup')}
-            >
-              <ShieldCheck size={13} aria-hidden="true" />
-              Admin Setup
-            </button>
-          )}
-        </div>
-
-        {/* Backend URL field (shown if not preconfigured or when user wants to check) */}
-        {!getEffectiveBackendUrl() && (
-          <div className="form-field">
-            <label htmlFor="auth-backend-url">Live Backend URL</label>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <input
-                id="auth-backend-url"
-                type="url"
-                value={backendUrl}
-                onChange={(e) => setBackendUrl(e.target.value)}
-                placeholder="https://www.pawelpiela.com/biegatak-api"
-                required
-                style={{ flex: 1 }}
-              />
+                }}
+                disabled={submitting}
+              >
+                {submitting ? <RefreshCw size={13} className="spin" /> : null}
+                Sync Now
+              </button>
               <button
                 type="button"
                 className="btn"
-                onClick={() => checkBootstrap(backendUrl)}
-                disabled={checkingBackend || !backendUrl.trim()}
+                onClick={async () => {
+                  setSubmitting(true);
+                  try {
+                    await onMasterSignOut();
+                    dialogRef.current?.close();
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+                disabled={submitting}
               >
-                {checkingBackend ? <RefreshCw size={13} className="spin" /> : 'Check'}
+                Sign Out
               </button>
             </div>
-          </div>
-        )}
+          </section>
 
-        {tab === 'setup' && (
-          <div
+          {/* Card 2: Live Backend (Intervals.icu) */}
+          <section
             style={{
-              padding: '0.65rem 0.85rem',
+              padding: '0.9rem 1rem',
               borderRadius: 'var(--radius-md)',
-              background: 'var(--accent-cobalt-soft)',
-              border: '1px solid rgba(56,189,248,0.3)',
-              fontSize: '0.78rem',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            Claim the administrator account for this server. Your existing telemetry database will remain bound to this admin account.
-          </div>
-        )}
-
-        {tab === 'setup' && bootstrap?.requiresSetupToken && (
-          <div className="form-field">
-            <label htmlFor="auth-setup-token">Server Setup Token (BIEGATAK_API_TOKEN)</label>
-            <input
-              id="auth-setup-token"
-              type="password"
-              value={setupToken}
-              onChange={(e) => setSetupToken(e.target.value)}
-              placeholder="Paste BIEGATAK_API_TOKEN from your VM .env"
-              required
-              autoComplete="off"
-            />
-          </div>
-        )}
-
-        {(tab === 'register' || tab === 'setup') && (
-          <div className="form-field">
-            <label htmlFor="auth-display-name">Display Name</label>
-            <input
-              id="auth-display-name"
-              type="text"
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="Your name"
-              required
-              minLength={2}
-              maxLength={80}
-              autoComplete="name"
-            />
-          </div>
-        )}
-
-        <div className="form-field">
-          <label htmlFor="auth-email">Email</label>
-          <input
-            id="auth-email"
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="runner@example.com"
-            required
-            autoComplete="email"
-          />
-        </div>
-
-        {tab === 'reset' && (
-          <div className="form-field">
-            <label htmlFor="auth-reset-code">One-Time Reset Code (from Admin)</label>
-            <input
-              id="auth-reset-code"
-              type="text"
-              value={resetCode}
-              onChange={(e) => setResetCode(e.target.value.toUpperCase())}
-              placeholder="XXXX-XXXX-XXXX"
-              required
-              autoComplete="off"
-              className="mono"
-            />
-          </div>
-        )}
-
-        <div className="form-field">
-          <label htmlFor="auth-password">
-            {tab === 'reset' ? 'New Password (min 8 chars)' : 'Password'}
-          </label>
-          <input
-            id="auth-password"
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={tab === 'login' ? 'Enter password' : 'At least 8 characters'}
-            required
-            minLength={tab === 'login' ? 1 : 8}
-            autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
-          />
-        </div>
-
-        {(tab === 'register' || tab === 'reset' || tab === 'setup') && (
-          <div className="form-field">
-            <label htmlFor="auth-confirm-password">Confirm Password</label>
-            <input
-              id="auth-confirm-password"
-              type="password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Repeat password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-            />
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role={notice.kind === 'error' ? 'alert' : 'status'}
-            style={{
+              background: 'var(--bg-elevated)',
+              border: '1px solid var(--border-subtle)',
               display: 'flex',
-              alignItems: 'flex-start',
-              gap: '0.55rem',
-              padding: '0.65rem 0.8rem',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '0.8rem',
-              background:
-                notice.kind === 'error'
-                  ? 'var(--accent-crimson-soft)'
-                  : notice.kind === 'pending'
-                  ? 'var(--accent-amber-soft)'
-                  : 'var(--accent-mint-soft)',
-              border: `1px solid ${
-                notice.kind === 'error'
-                  ? 'rgba(244,63,94,0.35)'
-                  : notice.kind === 'pending'
-                  ? 'rgba(245,176,65,0.35)'
-                  : 'rgba(45,212,160,0.35)'
-              }`,
+              flexDirection: 'column',
+              gap: '0.7rem',
             }}
           >
-            {notice.kind === 'error' ? (
-              <AlertTriangle size={16} color="var(--accent-crimson)" style={{ flexShrink: 0, marginTop: 2 }} />
-            ) : notice.kind === 'pending' ? (
-              <Clock size={16} color="var(--accent-amber)" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                <Server size={16} color={currentUser ? 'var(--accent-mint)' : 'var(--accent-amber)'} aria-hidden="true" />
+                <strong style={{ fontSize: '0.88rem' }}>Live Backend (Intervals.icu)</strong>
+              </div>
+              <span
+                className="mono"
+                style={{
+                  fontSize: '0.72rem',
+                  color: currentUser ? 'var(--accent-mint)' : 'var(--text-muted)',
+                }}
+              >
+                {currentUser ? (intervalsConfigured ? 'Connected' : 'Setup needed') : 'Not connected'}
+              </span>
+            </div>
+
+            {currentUser ? (
+              <>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                  <div>
+                    Account: <strong>{currentUser.displayName}</strong> ({currentUser.email} · {currentUser.role})
+                  </div>
+                  <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {getEffectiveBackendUrl()}
+                  </div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    Your Live Backend session token is encrypted and synced with your Master Cloud Account.
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      dialogRef.current?.close();
+                      onOpenSettings();
+                    }}
+                  >
+                    Backend Settings
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={async () => {
+                      setSubmitting(true);
+                      try {
+                        await onDisconnectLiveBackend();
+                      } finally {
+                        setSubmitting(false);
+                      }
+                    }}
+                    disabled={submitting}
+                  >
+                    Disconnect Live Backend
+                  </button>
+                </div>
+              </>
             ) : (
-              <CheckCircle2 size={16} color="var(--accent-mint)" style={{ flexShrink: 0, marginTop: 2 }} />
+              <>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                  Connect your BiegaTak Live Backend to pull live Intervals.icu telemetry. Credentials will be encrypted and synced across your devices.
+                </p>
+                {renderLiveBackendForm()}
+              </>
             )}
-            <span>{notice.text}</span>
-          </div>
-        )}
-
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '0.5rem',
-            paddingTop: '0.25rem',
-          }}
-        >
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ fontSize: '0.75rem' }}
-            onClick={() => {
-              dialogRef.current?.close();
-              onOpenSettings();
-            }}
-          >
-            Custom Backend / Token Settings
-          </button>
-
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
+          </section>
+        </div>
+      ) : standaloneLive ? (
+        <div style={{ padding: '1.1rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+          <div>
             <button
               type="button"
-              className="btn"
-              onClick={() => dialogRef.current?.close()}
+              className="btn btn-ghost"
+              style={{ fontSize: '0.75rem', paddingLeft: 0 }}
+              onClick={() => {
+                setStandaloneLive(false);
+                setNotice(null);
+              }}
             >
-              Cancel
+              ← Back to Master Cloud Sign In
             </button>
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? <RefreshCw size={14} className="spin" /> : null}
-              {tab === 'login'
-                ? 'Sign In'
-                : tab === 'register'
-                ? 'Request Access'
-                : tab === 'reset'
-                ? 'Update Password'
-                : 'Create Admin & Sign In'}
+          </div>
+          {renderLiveBackendForm()}
+        </div>
+      ) : (
+        <div style={{ padding: '1.15rem 1.2rem', display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+          <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+            Sign in with your PAWEL-DOS invite-only account (shared with Fieldwork) to sync your progress, encrypted API keys, and Live Backend connection across devices.
+          </p>
+          <form
+            style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setNotice(null);
+              setSubmitting(true);
+              try {
+                if (cloudMode === 'invite' && inviteToken) {
+                  await cloudSync.acceptInvite(inviteToken, password);
+                  onCloudAuthSuccess?.();
+                  dialogRef.current?.close();
+                } else if (cloudMode === 'recovery') {
+                  await cloudSync.completeRecoveryPassword(password);
+                  onCloudAuthSuccess?.();
+                  dialogRef.current?.close();
+                } else if (cloudMode === 'forgot') {
+                  await cloudSync.requestPasswordRecovery(email.trim());
+                  setNotice({ kind: 'ok', text: 'Recovery email sent if that address exists.' });
+                } else {
+                  await cloudSync.login(email.trim(), password);
+                  onCloudAuthSuccess?.();
+                  dialogRef.current?.close();
+                }
+              } catch (err: any) {
+                setNotice({ kind: 'error', text: err?.message || 'Cloud authentication failed.' });
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+          >
+            {cloudCaps.providers.length > 0 && cloudMode === 'signin' && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {cloudCaps.providers.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className="btn"
+                    onClick={() => cloudSync.oauthLogin(p)}
+                  >
+                    Sign in with {p}
+                  </button>
+                ))}
+              </div>
+            )}
+            {cloudMode !== 'invite' && cloudMode !== 'recovery' && (
+              <div className="form-field">
+                <label htmlFor="cloud-auth-email">Email</label>
+                <input
+                  id="cloud-auth-email"
+                  type="email"
+                  autoComplete="username"
+                  spellCheck={false}
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="athlete@example.com"
+                />
+              </div>
+            )}
+            {cloudMode !== 'forgot' && (
+              <div className="form-field">
+                <label htmlFor="cloud-auth-pw">
+                  {cloudMode === 'invite' || cloudMode === 'recovery' ? 'New Password' : 'Password'}
+                </label>
+                <input
+                  id="cloud-auth-pw"
+                  type="password"
+                  autoComplete={cloudMode === 'signin' ? 'current-password' : 'new-password'}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </div>
+            )}
+            {notice && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: '0.76rem',
+                  color: notice.kind === 'error' ? 'var(--accent-crimson)' : 'var(--accent-mint)',
+                }}
+              >
+                {notice.text}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-primary" disabled={submitting}>
+                {submitting ? <RefreshCw size={14} className="spin" /> : null}
+                {cloudMode === 'forgot'
+                  ? 'Send Reset Link'
+                  : cloudMode === 'invite'
+                  ? 'Activate Account'
+                  : cloudMode === 'recovery'
+                  ? 'Update Password'
+                  : 'Sign In'}
+              </button>
+              {cloudMode === 'signin' && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setCloudMode('forgot')}
+                >
+                  Forgot Password
+                </button>
+              )}
+              {cloudMode === 'forgot' && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setCloudMode('signin')}
+                >
+                  Back to Sign In
+                </button>
+              )}
+            </div>
+          </form>
+
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: '0.65rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ fontSize: '0.74rem', paddingLeft: 0 }}
+              onClick={() => {
+                setStandaloneLive(true);
+                setNotice(null);
+                if (backendUrl) void checkBootstrap(backendUrl);
+              }}
+            >
+              Use standalone Live Backend without Cloud Sync
             </button>
           </div>
         </div>
-      </form>
       )}
     </dialog>
   );

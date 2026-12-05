@@ -6,12 +6,12 @@ import {
   Compass,
   LayoutDashboard,
   LogIn,
-  LogOut,
   Menu,
   RefreshCw,
   Settings,
   Shield,
   SlidersHorizontal,
+  User,
 } from 'lucide-react';
 import type { AthleteSummary, UnitSystem } from '../types/intervals';
 import type { AuthUser } from '../types/auth';
@@ -39,7 +39,7 @@ interface TopBarProps {
   onSync: () => void;
   onOpenSettings: () => void;
   onOpenAuth: () => void;
-  onSignOut: () => void;
+  onSignOut?: () => void;
   onOpenLayers?: () => void;
 }
 
@@ -65,7 +65,6 @@ export function TopBar({
   onSync,
   onOpenSettings,
   onOpenAuth,
-  onSignOut,
   onOpenLayers,
 }: TopBarProps) {
   const headerRef = useRef<HTMLElement>(null);
@@ -357,20 +356,23 @@ export function TopBar({
                         onOpenAuth();
                       }}
                     >
-                      <span>Cloud: {cloudUser.email} ({cloudSyncState || 'synced'})</span>
+                      <User size={13} aria-hidden="true" />
+                      <span>
+                        Account: {cloudUser.email} ({cloudSyncState || 'synced'}
+                        {currentUser ? ' · Live' : ''})
+                      </span>
                     </button>
-                  ) : null}
-                  {currentUser ? (
+                  ) : currentUser ? (
                     <button
                       type="button"
                       className="btn site-nav-btn"
                       onClick={() => {
                         closeMenu();
-                        onSignOut();
+                        onOpenAuth();
                       }}
                     >
-                      <LogOut size={13} aria-hidden="true" />
-                      <span>Sign Out ({currentUser.displayName})</span>
+                      <User size={13} aria-hidden="true" />
+                      <span>Live: {currentUser.displayName}</span>
                     </button>
                   ) : (
                     <button
@@ -444,22 +446,34 @@ export function TopBar({
             <span className="sync-btn-label">{syncing ? 'Syncing…' : 'Sync'}</span>
           </button>
 
-          {currentUser ? (
+          {cloudUser ? (
             <button
               type="button"
               className="btn desktop-only-control"
-              onClick={onSignOut}
-              title={`Signed in as ${currentUser.email} — click to sign out`}
+              onClick={onOpenAuth}
+              title={`Cloud: ${cloudUser.email} (${cloudSyncState || 'synced'}) · Live Backend: ${currentUser ? 'connected' : 'snapshot'}`}
             >
-              <LogOut size={14} aria-hidden="true" />
-              <span>{currentUser.displayName}</span>
+              <User size={14} aria-hidden="true" />
+              <span style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {cloudUser.name || cloudUser.email}
+              </span>
+            </button>
+          ) : currentUser ? (
+            <button
+              type="button"
+              className="btn desktop-only-control"
+              onClick={onOpenAuth}
+              title={`Live Backend: ${currentUser.email} — click to manage account`}
+            >
+              <User size={14} aria-hidden="true" />
+              <span>Live: {currentUser.displayName}</span>
             </button>
           ) : (
             <button
               type="button"
               className="btn btn-primary desktop-only-control"
               onClick={onOpenAuth}
-              title="Sign in or register for live Intervals.icu sync"
+              title="Sign in to Cloud Sync & Live Backend"
             >
               <LogIn size={14} aria-hidden="true" />
               <span>Sign In</span>

@@ -12,7 +12,13 @@ import {
   updateUser,
 } from '@netlify/identity';
 import type { CrossAppContextSummary, CrossAppLoadEvent } from '../types/coach';
-import { loadRuntimeConfig, saveRuntimeConfig } from './runtimeConfig';
+import {
+  clearBackendSession,
+  getLocalConfigUpdatedAt,
+  loadRuntimeConfig,
+  saveRuntimeConfig,
+  setLocalConfigUpdatedAt,
+} from './runtimeConfig';
 import { loadViewConfig, saveViewConfig } from './viewConfig';
 import { mergeBiegatakLocalAndRemote } from './crossAppCoach';
 
@@ -138,7 +144,7 @@ function readLocalSnapshot() {
   }
   return {
     app: 'biegatak',
-    updatedAt: Date.now(),
+    updatedAt: getLocalConfigUpdatedAt(),
     runtimeConfig: safeRt,
     viewConfig,
     coachStore,
@@ -149,13 +155,16 @@ function writeLocalSnapshot(snap: any): void {
   if (!snap || typeof snap !== 'object') return;
   if (snap.runtimeConfig && typeof snap.runtimeConfig === 'object') {
     const cur = loadRuntimeConfig();
-    saveRuntimeConfig({
-      ...snap.runtimeConfig,
-      deepseekApiKey: cur.deepseekApiKey,
-      geminiApiKey: cur.geminiApiKey,
-      maptilerKey: cur.maptilerKey,
-      backendToken: cur.backendToken,
-    });
+    saveRuntimeConfig(
+      {
+        ...snap.runtimeConfig,
+        deepseekApiKey: cur.deepseekApiKey,
+        geminiApiKey: cur.geminiApiKey,
+        maptilerKey: cur.maptilerKey,
+        backendToken: cur.backendToken,
+      },
+      { silentTimestamp: true },
+    );
   }
   if (snap.viewConfig && typeof snap.viewConfig === 'object') {
     saveViewConfig(snap.viewConfig);
@@ -167,13 +176,14 @@ function writeLocalSnapshot(snap: any): void {
       // ignore
     }
   }
+  setLocalConfigUpdatedAt(Number(snap.updatedAt || Date.now()));
 }
 
 function hasLocalUserData(snap: any): boolean {
   const threads = snap?.coachStore?.threads || [];
   const hasCustomThreads = threads.some((t: any) => !String(t.id || '').startsWith('thread-demo-'));
   const hasCustomMemories = (snap?.coachStore?.memories || []).some((m: any) => Number(m.id || 0) >= 100);
-  return hasCustomThreads || hasCustomMemories || Boolean(snap?.runtimeConfig?.backendUrl);
+  return hasCustomThreads || hasCustomMemories || getLocalConfigUpdatedAt() > 0;
 }
 
 async function syncSecretsOnHydrate(): Promise<void> {
@@ -193,7 +203,7 @@ async function syncSecretsOnHydrate(): Promise<void> {
   if (remote.maptiler_key) patch.maptilerKey = remote.maptiler_key;
   if (remote.biegatak_backend_token) patch.backendToken = remote.biegatak_backend_token;
   if (Object.keys(patch).length > 0) {
-    saveRuntimeConfig(patch);
+    saveRuntimeConfig(patch, { silentTimestamp: true });
   }
 
   const toUpload: Record<string, string> = {};
@@ -382,14 +392,37 @@ export const cloudSync = {
       await logout();
     } finally {
       if (clearLocalSecrets) {
-        saveRuntimeConfig({
-          deepseekApiKey: '',
-          geminiApiKey: '',
-          maptilerKey: '',
-          backendToken: '',
-        });
+        clearBackendSession({ silentTimestamp: true });
+        saveRuntimeConfig(
+          {
+            deepseekApiKey: '',
+            geminiApiKey: '',
+            maptilerKey: '',
+            backendToken: '',
+          },
+          { silentTimestamp: true },
+        );
+        writeRevision(0);
+        setLocalConfigUpdatedAt(0);
       }
-      emitStatus({ user: null, state: 'signed_out', error: null });
+      emitStatus({ user: null, state: 'signed_out', revision: clearLocalSecrets ? 0 : currentStatus.revision, error: null });
+    }
+  },
+
+  async syncLiveBackendCredentials(opts: {
+    mode: 'live' | 'snapshot';
+    backendUrl?: string;
+    backendToken?: string;
+  }): Promise<void> {
+    if (!currentStatus.user) return;
+    try {
+      const token = opts.backendToken ? opts.backendToken.trim() : '';
+      await cloudSync.pushSecrets({
+        biegatak_backend_token: token || null,
+      });
+      await cloudSync.syncNow('push');
+    } catch {
+      // Non-fatal so offline / flaky networks stay resilient
     }
   },
 

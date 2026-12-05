@@ -314,11 +314,13 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
     }
   }
 
-  const useLocal = toMs(local.updatedAt) >= toMs(remote.updatedAt);
+  const localTs = toMs(local.updatedAt);
+  const remoteTs = toMs(remote.updatedAt);
+  const useLocal = localTs > 0 && localTs >= remoteTs;
 
   return {
     app: 'biegatak',
-    updatedAt: Math.max(toMs(local.updatedAt), toMs(remote.updatedAt), Date.now()),
+    updatedAt: Math.max(localTs, remoteTs, 1),
     runtimeConfig: useLocal ? local.runtimeConfig || remote.runtimeConfig : remote.runtimeConfig || local.runtimeConfig,
     viewConfig: useLocal ? local.viewConfig || remote.viewConfig : remote.viewConfig || local.viewConfig,
     coachStore: {

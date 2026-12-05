@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { api } from './lib/api';
+import { api, LiveApiError } from './lib/api';
 import { cloudSync, type CloudSyncStatus } from './lib/cloudSync';
 import { evaluateRunningHandoffNotes, normalizeRunActivityToLoadEvent } from './lib/crossAppCoach';
 import { clearBackendSession, loadRuntimeConfig, resetToSnapshotMode } from './lib/runtimeConfig';
@@ -87,41 +87,31 @@ export function App() {
     cloudSync.schedulePush();
   }, []);
 
-  useEffect(() => {
-    const unsub = cloudSync.subscribe((st) => setCloudStatus(st));
-    cloudSync
-      .init()
-      .then((res) => {
-        if (res.user) {
-          setConfigVersion((v) => v + 1);
-        }
-        if (res.callbackType === 'invite' && res.inviteToken) {
-          setInviteToken(res.inviteToken);
-          setAuthInitialMode('invite');
-          setAuthOpen(true);
-        } else if (res.callbackType === 'recovery') {
-          setAuthInitialMode('recovery');
-          setAuthOpen(true);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      unsub();
-    };
-  }, []);
-
   const loadOverview = useCallback(async (includeAll: boolean) => {
     setLoading(true);
     setError(null);
     try {
       const cfg = loadRuntimeConfig();
       if (cfg.mode === 'live') {
-        const status = await api.getStatus();
-        setCurrentUser(status.user ?? null);
-        setIntervalsConfigured(Boolean(status.configured));
-        if (!status.configured) {
-          setOverview(null);
-          return;
+        try {
+          const status = await api.getStatus();
+          setCurrentUser(status.user ?? null);
+          setIntervalsConfigured(Boolean(status.configured));
+          if (!status.configured) {
+            setOverview(null);
+            return;
+          }
+        } catch (statusErr: any) {
+          if (statusErr instanceof LiveApiError && statusErr.status === 401) {
+            clearBackendSession({ silentTimestamp: true });
+            setCurrentUser(null);
+            setIntervalsConfigured(true);
+            setNotice('Live Backend session expired. Open your Account menu to reconnect.');
+            const fallbackData = await api.getOverview(includeAll);
+            setOverview(fallbackData);
+            return;
+          }
+          throw statusErr;
         }
       } else {
         setCurrentUser(null);
@@ -153,6 +143,31 @@ export function App() {
   useEffect(() => {
     loadOverview(allSports);
   }, [allSports, loadOverview]);
+
+  useEffect(() => {
+    const unsub = cloudSync.subscribe((st) => setCloudStatus(st));
+    cloudSync
+      .init()
+      .then((res) => {
+        if (res.user) {
+          setConfig(loadViewConfig());
+          setConfigVersion((v) => v + 1);
+          void loadOverview(false);
+        }
+        if (res.callbackType === 'invite' && res.inviteToken) {
+          setInviteToken(res.inviteToken);
+          setAuthInitialMode('invite');
+          setAuthOpen(true);
+        } else if (res.callbackType === 'recovery') {
+          setAuthInitialMode('recovery');
+          setAuthOpen(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      unsub();
+    };
+  }, [loadOverview]);
 
   useEffect(() => {
     const onHash = () => {
@@ -259,17 +274,45 @@ export function App() {
     loadOverview(allSports);
   };
 
-  const handleSignOut = async () => {
+  const handleDisconnectLiveBackend = async () => {
     try {
-      await api.logout();
+      if (loadRuntimeConfig().mode === 'live') {
+        await api.logout();
+      }
     } catch {
       // ignore logout network errors
     }
+    const prevBackendUrl = loadRuntimeConfig().backendUrl;
     clearBackendSession();
+    await cloudSync.syncLiveBackendCredentials({
+      mode: 'snapshot',
+      backendUrl: prevBackendUrl,
+      backendToken: '',
+    });
     setCurrentUser(null);
     setIntervalsConfigured(true);
     setError(null);
-    setNotice('Signed out. Switched back to Public Snapshot mode.');
+    setNotice('Disconnected Live Backend. Switched to Public Snapshot.');
+    setConfigVersion((v) => v + 1);
+    if (route.page === 'admin') {
+      goCommandCenter();
+    }
+    loadOverview(allSports);
+  };
+
+  const handleMasterSignOut = async () => {
+    try {
+      if (loadRuntimeConfig().mode === 'live') {
+        await api.logout();
+      }
+    } catch {
+      // ignore logout network errors
+    }
+    await cloudSync.signOut(true);
+    setCurrentUser(null);
+    setIntervalsConfigured(true);
+    setError(null);
+    setNotice('Signed out of Cloud Account and Live Backend.');
     setConfigVersion((v) => v + 1);
     if (route.page === 'admin') {
       goCommandCenter();
@@ -321,8 +364,11 @@ export function App() {
         lastSyncAt={overview?.lastSyncAt ?? null}
         onSync={handleSync}
         onOpenSettings={() => setSettingsOpen(true)}
-        onOpenAuth={() => setAuthOpen(true)}
-        onSignOut={handleSignOut}
+        onOpenAuth={() => {
+          setAuthInitialMode('cloud');
+          setAuthOpen(true);
+        }}
+        onSignOut={handleDisconnectLiveBackend}
         onOpenLayers={route.page === 'run' ? () => setLayersOpen(true) : undefined}
       />
 
@@ -466,8 +512,11 @@ export function App() {
         units={config.units}
         onChangeUnits={(units) => updateConfig({ ...config, units })}
         currentUser={currentUser}
-        onOpenAuth={() => setAuthOpen(true)}
-        onSignOut={handleSignOut}
+        onOpenAuth={() => {
+          setAuthInitialMode('live');
+          setAuthOpen(true);
+        }}
+        onSignOut={handleDisconnectLiveBackend}
         onConfigSaved={() => {
           setConfigVersion((v) => v + 1);
           loadOverview(allSports);
@@ -478,15 +527,21 @@ export function App() {
         open={authOpen}
         initialMode={authInitialMode}
         inviteToken={inviteToken}
+        cloudStatus={cloudStatus}
+        currentUser={currentUser}
+        intervalsConfigured={intervalsConfigured}
         onClose={() => {
           setAuthOpen(false);
           setAuthInitialMode('cloud');
         }}
         onAuthSuccess={handleAuthSuccess}
         onCloudAuthSuccess={() => {
+          setConfig(loadViewConfig());
           setConfigVersion((v) => v + 1);
-          loadOverview(allSports);
+          void loadOverview(allSports);
         }}
+        onMasterSignOut={handleMasterSignOut}
+        onDisconnectLiveBackend={handleDisconnectLiveBackend}
         onOpenSettings={() => setSettingsOpen(true)}
       />
     </div>

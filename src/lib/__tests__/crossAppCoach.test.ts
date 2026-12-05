@@ -174,4 +174,43 @@ describe('BiegaTak cross-app coach & sync', () => {
     assert.ok(reply.includes('Cross-Training & Interference Audit'));
     assert.ok(reply.includes(dash.readiness.verdict));
   });
+
+  it('preserves remote live runtimeConfig when local device has updatedAt = 0, and prefers newer local switch', () => {
+    const hydrated = mergeBiegatakLocalAndRemote(
+      {
+        updatedAt: 0,
+        runtimeConfig: { mode: 'snapshot', backendUrl: '' },
+        viewConfig: { units: 'metric', basemap: 'dark' },
+        coachStore: {},
+      },
+      {
+        updatedAt: 5000,
+        runtimeConfig: { mode: 'live', backendUrl: 'https://www.pawelpiela.com/biegatak-api' },
+        viewConfig: { units: 'imperial', basemap: 'topo' },
+        coachStore: {},
+      },
+    );
+    assert.equal(hydrated.runtimeConfig.mode, 'live');
+    assert.equal(hydrated.runtimeConfig.backendUrl, 'https://www.pawelpiela.com/biegatak-api');
+    assert.equal(hydrated.viewConfig.units, 'imperial');
+    assert.equal(hydrated.updatedAt, 5000);
+
+    const switchedBack = mergeBiegatakLocalAndRemote(
+      {
+        updatedAt: 9000,
+        runtimeConfig: { mode: 'snapshot', backendUrl: 'https://www.pawelpiela.com/biegatak-api' },
+        viewConfig: { units: 'metric', basemap: 'dark' },
+        coachStore: {},
+      },
+      {
+        updatedAt: 5000,
+        runtimeConfig: { mode: 'live', backendUrl: 'https://www.pawelpiela.com/biegatak-api' },
+        viewConfig: { units: 'imperial', basemap: 'topo' },
+        coachStore: {},
+      },
+    );
+    assert.equal(switchedBack.runtimeConfig.mode, 'snapshot');
+    assert.equal(switchedBack.viewConfig.units, 'metric');
+    assert.equal(switchedBack.updatedAt, 9000);
+  });
 });

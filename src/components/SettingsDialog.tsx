@@ -223,6 +223,9 @@ export function SettingsDialog({
     } catch {
       // snapshot is synchronous/safe
     }
+    if (cloudSync.getStatus().user) {
+      cloudSync.schedulePush(200);
+    }
     onConfigSaved();
   };
 
@@ -454,8 +457,8 @@ export function SettingsDialog({
             </button>
           </div>
           <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
-            All preferences and optional API keys entered here are saved only in your browser&apos;s{' '}
-            <code>localStorage</code>. Nothing is sent to or stored on a central server.
+            All preferences and optional API keys entered here are saved in your browser&apos;s{' '}
+            <code>localStorage</code> and synced encrypted when signed into your Master Cloud Account.
           </span>
         </div>
 
@@ -563,7 +566,7 @@ export function SettingsDialog({
                           onSignOut();
                         }}
                       >
-                        Sign Out
+                        Disconnect
                       </button>
                     )}
                   </div>
@@ -627,7 +630,7 @@ export function SettingsDialog({
                     onOpenAuth();
                   }}
                 >
-                  Sign In / Register
+                  Connect Live Backend
                 </button>
               </div>
             )}
