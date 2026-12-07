@@ -94,7 +94,7 @@ export function evaluateRunningHandoffNotes(
   nowMs = Date.now(),
 ): Array<{
   fromApp: 'biegatak';
-  toApp: 'fieldwork';
+  toApp: 'fieldwork' | 'cruxlab';
   category: CrossAppPeerNote['category'];
   priority: CrossAppPeerNote['priority'];
   message: string;
@@ -135,13 +135,31 @@ export function evaluateRunningHandoffNotes(
         ttlHours: 48,
       });
     }
+
+    if ((ev.distanceKm ?? 0) >= 18 || (ev.elevationGainM ?? 0) >= 450 || lowerBody >= 80) {
+      notes.push({
+        fromApp: 'biegatak',
+        toApp: 'cruxlab',
+        category: 'volume_adjustment',
+        priority: 'medium',
+        message: `BiegaTak logged a high-strain run (${ev.distanceKm ?? 0} km${ev.elevationGainM ? `, +${ev.elevationGainM}m` : ''}) on ${ev.localDate}. Account for systemic CNS fatigue in CruxLab.`,
+        context: {
+          activityId: act.id,
+          distanceKm: ev.distanceKm,
+          elevationGainM: ev.elevationGainM,
+          lowerBodyLoad: lowerBody,
+        },
+        dedupeKey: `bt-run-cl-${act.id}`,
+        ttlHours: 48,
+      });
+    }
   }
 
-  return notes.slice(0, 3);
+  return notes.slice(0, 6);
 }
 
 /**
- * Merge synced Fieldwork load & active peer notes into BiegaTak's ReadinessSnapshot.
+ * Merge synced Fieldwork & CruxLab load and active peer notes into BiegaTak's ReadinessSnapshot.
  */
 export function applyCrossAppToReadiness(
   readiness: ReadinessSnapshot,
@@ -153,7 +171,7 @@ export function applyCrossAppToReadiness(
   const peerLoad = Array.isArray(crossApp.peerLoad)
     ? crossApp.peerLoad
     : Array.isArray(crossApp.recentLoad)
-      ? crossApp.recentLoad.filter((e) => (e.source_app ?? e.sourceApp) === 'fieldwork')
+      ? crossApp.recentLoad.filter((e) => (e.source_app ?? e.sourceApp) !== 'biegatak')
       : [];
 
   const cutoff48h = nowMs - 48 * 3600 * 1000;
@@ -165,27 +183,36 @@ export function applyCrossAppToReadiness(
 
   const mergedCross = [...(readiness.recentCrossTraining48h || [])];
   let heavyLegs48h = false;
+  let heavyClimb48h = false;
 
   for (const ev of peerLoad) {
+    const source = ev.source_app ?? ev.sourceApp ?? 'fieldwork';
     const occurredStr = ev.occurred_at ?? ev.occurredAt ?? '';
     const ts = Date.parse(occurredStr);
     if (!Number.isFinite(ts) || ts < cutoff48h || ts > nowMs + 6 * 3600 * 1000) continue;
 
     const localDate = ev.local_date ?? ev.localDate ?? occurredStr.slice(0, 10);
-    const label = `Fieldwork: ${ev.modality || 'strength'}`;
+    const isCrux = source === 'cruxlab';
+    const label = isCrux ? `CruxLab: ${ev.modality || 'climbing'}` : `Fieldwork: ${ev.modality || 'strength'}`;
     const dedupe = `${localDate}|${label.toLowerCase()}`;
     const lowerLoad = Number(ev.lower_body_load ?? ev.lowerBodyLoad ?? 0);
-    if (lowerLoad >= 60) heavyLegs48h = true;
+    const loadScore = Number(ev.load_score ?? ev.loadScore ?? 45);
+    const rpe = Number(ev.rpe ?? 0);
+    if (!isCrux && lowerLoad >= 60) heavyLegs48h = true;
+    if (isCrux && (loadScore >= 850 || rpe >= 8.5)) heavyClimb48h = true;
 
     if (!existingKeys.has(dedupe)) {
       existingKeys.add(dedupe);
       mergedCross.push({
-        id: `fw-${ev.external_event_id ?? ev.externalEventId ?? localDate}`,
+        id: `${isCrux ? 'cl' : 'fw'}-${ev.external_event_id ?? ev.externalEventId ?? localDate}`,
         date: localDate,
-        type: ev.modality === 'fingerboard' || ev.modality === 'climbing_strength' ? 'RockClimbing' : 'WeightTraining',
+        type:
+          isCrux || ev.modality === 'fingerboard' || ev.modality === 'climbing_strength'
+            ? 'RockClimbing'
+            : 'WeightTraining',
         name: ev.summary || label,
         hoursAgo: Math.max(1, Math.round((nowMs - ts) / 3600000)),
-        load: Math.round(Number(ev.load_score ?? ev.loadScore ?? 45)),
+        load: Math.round(loadScore),
       });
     }
   }
@@ -199,15 +226,18 @@ export function applyCrossAppToReadiness(
   const reasons = [...(readiness.reasons || [])];
   let recommendation = readiness.recommendation;
 
-  if (heavyLegs48h || highNote) {
+  if (heavyLegs48h || heavyClimb48h || highNote) {
     if (verdict === 'GREEN') verdict = 'AMBER';
     if (highNote) {
-      reasons.unshift(`Fieldwork Coach Note: ${highNote.message}`);
-    } else {
+      const senderLabel = highNote.from_app === 'cruxlab' ? 'CruxLab' : 'Fieldwork';
+      reasons.unshift(`${senderLabel} Coach Note: ${highNote.message}`);
+    } else if (heavyLegs48h) {
       reasons.unshift('Fieldwork logged heavy lower-body strength within 48h — keep today easy (≤151 bpm).');
+    } else if (heavyClimb48h) {
+      reasons.unshift('CruxLab logged high systemic climbing strain within 48h — keep today easy (≤151 bpm).');
     }
     recommendation =
-      'Cross-app lower-body fatigue detected from Fieldwork. Favor easy aerobic running (≤151 bpm) or allow extra recovery before quality.';
+      'Cross-app fatigue detected from peer coaching labs. Favor easy aerobic running (≤151 bpm) or allow extra recovery before quality.';
   }
 
   return {

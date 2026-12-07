@@ -562,7 +562,7 @@ export function AuthDialog({
     ? 'PAWEL-DOS Master Account'
     : standaloneLive
     ? 'Standalone Live Backend (No Cloud Sync)'
-    : 'Master Account · Fieldwork + BiegaTak';
+    : 'Master Account · Fieldwork + BiegaTak + CruxLab';
 
   return (
     <dialog
@@ -624,7 +624,7 @@ export function AuthDialog({
               {cloudUser.email}
             </div>
             <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-              Syncs your Fieldwork &amp; BiegaTak settings, encrypted API keys, coach threads, and Live Backend connection across devices.
+              Syncs your Fieldwork, BiegaTak &amp; CruxLab settings, encrypted API keys, coach threads, and Live Backend connection across devices.
             </p>
             {cloudStatus.error && (
               <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--accent-crimson)' }}>

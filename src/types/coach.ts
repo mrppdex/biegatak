@@ -323,8 +323,8 @@ export interface CoachDashboardResponse {
 
 export interface CrossAppLoadEvent {
   id?: string;
-  sourceApp?: 'fieldwork' | 'biegatak';
-  source_app?: 'fieldwork' | 'biegatak';
+  sourceApp?: 'fieldwork' | 'biegatak' | 'cruxlab';
+  source_app?: 'fieldwork' | 'biegatak' | 'cruxlab';
   externalEventId?: string;
   external_event_id?: string;
   occurredAt?: string;
@@ -356,8 +356,8 @@ export interface CrossAppLoadEvent {
 
 export interface CrossAppPeerNote {
   id: string;
-  from_app: 'fieldwork' | 'biegatak';
-  to_app: 'fieldwork' | 'biegatak';
+  from_app: 'fieldwork' | 'biegatak' | 'cruxlab';
+  to_app: 'fieldwork' | 'biegatak' | 'cruxlab';
   category:
     | 'fatigue_warning'
     | 'volume_adjustment'
@@ -375,8 +375,9 @@ export interface CrossAppPeerNote {
 }
 
 export interface CrossAppContextSummary {
-  app: 'fieldwork' | 'biegatak';
-  peerApp?: 'fieldwork' | 'biegatak';
+  app: 'fieldwork' | 'biegatak' | 'cruxlab';
+  peerApp?: 'fieldwork' | 'biegatak' | 'cruxlab';
+  peerApps?: Array<'fieldwork' | 'biegatak' | 'cruxlab'>;
   days?: number;
   generatedAt?: string;
   recentLoad: CrossAppLoadEvent[];

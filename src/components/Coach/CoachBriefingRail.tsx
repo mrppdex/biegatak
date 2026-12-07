@@ -212,12 +212,12 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
 
             {activeFieldworkNotes.length > 0 && (
               <div className="coach-rail-section">
-                <div className="card-eyebrow">Fieldwork Cross-App Coach Notes</div>
+                <div className="card-eyebrow">Cross-Lab Coach Notes</div>
                 {activeFieldworkNotes.map((note) => (
                   <div key={note.id} className="coach-rail-note" style={{ marginBottom: 6 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                       <span className={`pill ${note.priority === 'high' ? 'pill-hot' : 'pill-warn'}`} style={{ fontSize: '0.62rem' }}>
-                        {note.priority.toUpperCase()} · {note.category.replace('_', ' ')}
+                        {note.from_app.toUpperCase()} · {note.priority.toUpperCase()} · {note.category.replace('_', ' ')}
                       </span>
                       {onAckPeerNote && (
                         <button

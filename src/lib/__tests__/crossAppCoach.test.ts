@@ -38,10 +38,12 @@ describe('BiegaTak cross-app coach & sync', () => {
     assert.ok((ev.lowerBodyLoad ?? 0) >= 80);
 
     const notes = evaluateRunningHandoffNotes([longRun], nowMs);
-    assert.equal(notes.length, 1);
+    assert.equal(notes.length, 2);
     assert.equal(notes[0].toApp, 'fieldwork');
     assert.equal(notes[0].priority, 'high');
     assert.equal(notes[0].dedupeKey, 'bt-run-i9991');
+    assert.equal(notes[1].toApp, 'cruxlab');
+    assert.equal(notes[1].dedupeKey, 'bt-run-cl-i9991');
   });
 
   it('downgrades GREEN readiness to AMBER when Fieldwork reports heavy legs or high-priority note', () => {
@@ -212,5 +214,56 @@ describe('BiegaTak cross-app coach & sync', () => {
     assert.equal(switchedBack.runtimeConfig.mode, 'snapshot');
     assert.equal(switchedBack.viewConfig.units, 'metric');
     assert.equal(switchedBack.updatedAt, 9000);
+  });
+
+  it('incorporates CruxLab climbing load and notes into BiegaTak readiness', () => {
+    const adjusted = applyCrossAppToReadiness(
+      {
+        asOfDate: '2026-12-05',
+        verdict: 'GREEN',
+        reasons: ['HRV stable'],
+        recommendation: 'Proceed as planned.',
+        hrv: {
+          todayMs: 70, mean60Ms: 68, sd60Ms: 4, lowBoundMs: 66, highBoundMs: 70, n60: 60,
+          legacyLowDaysInLast3: 0, legacyRuleTriggered: false, todayZ: 0.5,
+          lnMean60: 4.2, lnSd60: 0.06, swcLowLn: 4.17, swcHighLn: 4.23,
+          lnMean7: 4.22, lnCv7Pct: 1.5, rawCv7Pct: 4.0, lnStatus: 'normal', recent7Days: [],
+        },
+        rhr: { todayBpm: 45, mean60Bpm: 46, sd60Bpm: 1.5, todayZ: -0.6 },
+        sleep: { lastNightH: 7.8, median60H: 7.5, balance3dH: 0.5 },
+        load: {
+          ctl: 54, atl: 55, tsb: -1, ewmaAcuteRun: 50, ewmaChronicRun: 52,
+          ewmaAcwrRun: 0.96, ewmaAcwrStatus: 'sweet_spot', ewmaAcuteAll: 55, ewmaChronicAll: 54,
+          ewmaAcwrAll: 1.02, monotony7dRun: 1.3, strain7dRun: 400, monotony7dAll: 1.4,
+          strain7dAll: 450, runLoad7d: 310, allLoad7d: 340,
+        },
+        recentCrossTraining48h: [],
+      },
+      {
+        app: 'biegatak',
+        recentLoad: [],
+        peerLoad: [
+          {
+            source_app: 'cruxlab',
+            external_event_id: 'cl-comp-1',
+            occurred_at: '2026-12-05T08:00:00Z',
+            local_date: '2026-12-05',
+            duration_min: 120,
+            modality: 'climbing_competition',
+            rpe: 9,
+            load_score: 1080,
+            finger_load: 88,
+            summary: '120m CruxLab Regional Finals',
+          },
+        ],
+        activePeerNotes: [],
+      },
+      nowMs,
+    );
+
+    assert.equal(adjusted.verdict, 'AMBER');
+    assert.equal(adjusted.recentCrossTraining48h.length, 1);
+    assert.equal(adjusted.recentCrossTraining48h[0].type, 'RockClimbing');
+    assert.ok(adjusted.reasons[0].includes('CruxLab'));
   });
 });

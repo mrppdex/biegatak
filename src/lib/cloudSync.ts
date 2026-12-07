@@ -569,7 +569,7 @@ export const cloudSync = {
 
   async createPeerNote(note: {
     fromApp: 'biegatak';
-    toApp: 'fieldwork';
+    toApp: 'fieldwork' | 'cruxlab';
     category: string;
     priority: string;
     message: string;

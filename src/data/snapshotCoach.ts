@@ -931,10 +931,16 @@ const SNAPSHOT_TOOL_SCHEMAS = [
   },
   {
     name: 'leave_peer_coach_note',
-    description: 'Leave a prioritized handoff note for the Fieldwork Strength Coach (e.g. heavy long run or trail climb fatigue warning).',
+    description:
+      'Leave a prioritized handoff note for the Fieldwork Strength Coach or CruxLab Climbing Coach (e.g. heavy long run or trail climb fatigue warning).',
     parameters: {
       type: 'object',
       properties: {
+        toApp: {
+          type: 'string',
+          enum: ['fieldwork', 'cruxlab'],
+          description: 'Target coaching lab (defaults to fieldwork).',
+        },
         category: {
           type: 'string',
           enum: ['fatigue_warning', 'volume_adjustment', 'injury_caution', 'schedule_conflict', 'recovery_clear', 'goal_alignment'],
@@ -1012,15 +1018,16 @@ async function executeSnapshotTool(name: string, args: Record<string, any>): Pro
     case 'leave_peer_coach_note': {
       const message = String(args.message || '').trim();
       if (!message) return { output: { ok: false }, summary: 'Missing message' };
+      const toApp = args.toApp === 'cruxlab' ? 'cruxlab' : 'fieldwork';
       await cloudSync.createPeerNote({
         fromApp: 'biegatak',
-        toApp: 'fieldwork',
+        toApp,
         category: String(args.category || 'fatigue_warning'),
         priority: String(args.priority || 'medium'),
         message: message.slice(0, 600),
         ttlHours: Number(args.ttlHours) || 48,
       });
-      return { output: { ok: true, message }, summary: 'Left handoff note for Fieldwork' };
+      return { output: { ok: true, message }, summary: `Left handoff note for ${toApp === 'cruxlab' ? 'CruxLab' : 'Fieldwork'}` };
     }
     case 'save_coach_memory': {
       const res = addSnapshotCoachMemory(String(args.category || 'finding'), String(args.fact || ''));
