@@ -163,6 +163,7 @@ export function CommandCenter({
           monthly={overview.rollups.monthly}
           events={overview.events}
           activities={overview.activities}
+          runSettings={overview.runSettings}
           units={units}
           onSelectRun={onSelectRun}
         />

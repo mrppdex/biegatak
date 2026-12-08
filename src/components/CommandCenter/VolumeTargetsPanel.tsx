@@ -2,13 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { Calendar, CheckCircle2, ChevronDown, ChevronUp, Target } from 'lucide-react';
 import { getSnapshotOrchestratedPlan } from '../../data/snapshotCoach';
 import { formatDateDay, formatDistance, formatDistanceValue, formatElevation } from '../../lib/format';
-import type { ActivitySummary, CalendarEvent, RollupBucket, UnitSystem } from '../../types/intervals';
-
-interface PlannedWorkoutStepView {
-  label: string;
-  durationText?: string;
-  targetText?: string;
-}
+import {
+  extractEventTargetSummary,
+  formatIntervalsWorkoutSteps,
+  type PlannedWorkoutStepView,
+} from '../../lib/intervalsSteps';
+import type { ActivitySummary, CalendarEvent, RollupBucket, RunSettings, UnitSystem } from '../../types/intervals';
 
 interface PlannedWorkoutItem {
   id: string;
@@ -39,19 +38,12 @@ function getLocalTodayIso(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
-function extractPaceOrHrFromText(text?: string | null): string | null {
-  if (!text) return null;
-  const paceMatch = text.match(/\b\d:\d{2}(?:-\d:\d{2})?\s*\/km\b/i);
-  const hrMatch = text.match(/\b\d{2,3}(?:-\d{2,3})?\s*%\s*LTHR\b/i);
-  const parts = [paceMatch?.[0], hrMatch?.[0]].filter(Boolean);
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
 interface VolumeTargetsPanelProps {
   weekly: RollupBucket[];
   monthly: RollupBucket[];
   events: CalendarEvent[];
   activities: ActivitySummary[];
+  runSettings?: RunSettings | null;
   units: UnitSystem;
   onSelectRun: (id: string) => void;
 }
@@ -61,6 +53,7 @@ export function VolumeTargetsPanel({
   monthly,
   events,
   activities,
+  runSettings,
   units,
   onSelectRun,
 }: VolumeTargetsPanelProps) {
@@ -106,31 +99,14 @@ export function VolumeTargetsPanel({
       const paired = ev.paired_activity_id ? actById.get(ev.paired_activity_id) : null;
       const comp = paired?.compliance != null ? Math.round(paired.compliance) : null;
       const doc = ev.workout_doc;
-      const rawSteps = Array.isArray(doc?.steps) ? doc.steps : [];
-      const steps: PlannedWorkoutStepView[] = rawSteps.map((st: any) => {
-        const durSec = Number(st?.duration ?? 0);
-        const distM = Number(st?.distance ?? 0);
-        const durationText =
-          durSec > 0
-            ? durSec < 60
-              ? `${Math.round(durSec)}s`
-              : `${Math.round(durSec / 60)}m`
-            : distM > 0
-              ? `${(distM / 1000).toFixed(2)} km`
-              : undefined;
-        const targetText = [st?.pace, st?.hr, st?.target].filter(Boolean).join(' · ') || undefined;
-        return {
-          label: String(st?.text || st?.name || st?.description || 'Workout step').trim(),
-          durationText,
-          targetText,
-        };
-      });
+      const formatOpts = {
+        lthr: paired?.lthr ?? runSettings?.lthr,
+        thresholdPaceMps: paired?.threshold_pace ?? runSettings?.threshold_pace,
+      };
+      const steps = formatIntervalsWorkoutSteps(doc?.steps, formatOpts);
 
       const durMin = doc?.duration && Number(doc.duration) > 0 ? Math.round(Number(doc.duration) / 60) : null;
-      const targetSummary =
-        ev.target ||
-        steps.find((s) => Boolean(s.targetText))?.targetText ||
-        extractPaceOrHrFromText(ev.description || doc?.description);
+      const targetSummary = extractEventTargetSummary(ev, steps, formatOpts);
 
       const item: PlannedWorkoutItem = {
         id: String(ev.id),
