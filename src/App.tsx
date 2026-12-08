@@ -119,6 +119,24 @@ export function App() {
       }
       const data = await api.getOverview(includeAll);
       setOverview(data);
+      try {
+        const complianceByActivityId: Record<string, number> = {};
+        for (const a of data.activities ?? []) {
+          if (a?.id && typeof a.compliance === 'number') {
+            complianceByActivityId[String(a.id)] = a.compliance;
+          }
+        }
+        window.localStorage.setItem(
+          'biegatak.intervalsEventsCache.v1',
+          JSON.stringify({
+            updatedAt: new Date().toISOString(),
+            events: data.events ?? [],
+            complianceByActivityId,
+          }),
+        );
+      } catch {
+        // ignore storage quota errors
+      }
       if (cloudSync.getStatus().user && Array.isArray(data.activities)) {
         const cutoff14d = Date.now() - 14 * 24 * 3600 * 1000;
         const recentRuns = data.activities
