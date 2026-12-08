@@ -10,6 +10,7 @@ import type {
   CoachToolTraceItem,
   EfficiencyAndVdotReport,
   GeminiModelInfo,
+  OrchestratedPlan,
   ReadinessSnapshot,
   ShoeLedgerReport,
 } from '../types/coach';
@@ -28,6 +29,7 @@ interface LocalCoachStore {
   threads: CoachThread[];
   messagesByThread: Record<string, CoachMessage[]>;
   actionsById: Record<string, CoachActionRecord>;
+  orchestratedPlan?: OrchestratedPlan | null;
   shoeOverrides?: {
     activityOverrides: Record<string, { shoeKey: string; reason: string }>;
     dateOverrides: Record<string, { shoeKey: string; reason: string }>;
@@ -588,6 +590,7 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
     pendingActions,
     todayForecast: patterns.todayForecast,
     crossApp,
+    orchestratedPlan: store.orchestratedPlan ?? null,
     latestRun: latestRunAct
       ? {
           id: latestRunAct.id,
@@ -600,6 +603,17 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
         }
       : null,
   };
+}
+
+export function getSnapshotOrchestratedPlan(): OrchestratedPlan | null {
+  return loadStore().orchestratedPlan ?? null;
+}
+
+export function setSnapshotOrchestratedPlan(plan: OrchestratedPlan | null): OrchestratedPlan | null {
+  const store = loadStore();
+  store.orchestratedPlan = plan;
+  saveStore(store);
+  return store.orchestratedPlan ?? null;
 }
 
 export function getSnapshotCoachThreads(): { threads: CoachThread[] } {

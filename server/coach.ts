@@ -2091,3 +2091,320 @@ export async function runCoachTurnStream(params: {
     actions: proposedActions,
   });
 }
+
+export interface ServerOrchestrateDirective {
+  directiveId?: string;
+  weekStart: string;
+  weekEnd?: string;
+  priorityTier: 'primary_peak' | 'secondary_build' | 'maintenance' | 'excluded';
+  maxSessions?: number;
+  maxHours?: number;
+  availableDays?: string[];
+  doubleDayDates?: string[];
+  heavyLegDates?: string[];
+  peerConstraints?: string[];
+  targetEvent?: { name?: string; date?: string; distanceKm?: number };
+}
+
+function addDaysIsoServer(isoDate: string, days: number): string {
+  const base = new Date(`${isoDate.slice(0, 10)}T12:00:00Z`);
+  if (Number.isNaN(base.getTime())) return isoDate.slice(0, 10);
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
+function fmtPaceServer(secPerKm: number): string {
+  const clamped = Math.max(180, Math.min(480, Math.round(secPerKm)));
+  return `${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, '0')}`;
+}
+
+export async function orchestrateRunningMicrocycle(params: {
+  directive: ServerOrchestrateDirective;
+  provider?: CoachProvider;
+  model?: string;
+  crossAppContext?: Record<string, any>;
+}) {
+  const { directive } = params;
+  const profile = getCoachProfile();
+  const readiness = computeReadinessSnapshot();
+  const efficiency = computeAerobicEfficiencyAndVdot();
+  const runtimeCfg = getCoachRuntimeConfig();
+
+  const weekStart = (directive.weekStart || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const weekEnd = (directive.weekEnd || addDaysIsoServer(weekStart, 6)).slice(0, 10);
+  const toolTrace: CoachToolTraceItem[] = [
+    {
+      name: 'compute_readiness_and_vdot',
+      args: { weekStart, priorityTier: directive.priorityTier },
+      summary: `Live readiness ${readiness.verdict} (ACWR ${readiness.load.ewmaAcwrRun ?? '—'}), VDOT ${efficiency.vdot.current}`,
+    },
+  ];
+
+  if (directive.priorityTier === 'excluded') {
+    const nowIso = new Date().toISOString();
+    return {
+      mode: 'live' as const,
+      provider: params.provider || runtimeCfg.provider,
+      plan: {
+        id: `sztab-run-${weekStart}`,
+        orchestratedBy: 'sztab' as const,
+        directiveId: directive.directiveId,
+        priorityTier: 'excluded' as const,
+        weekStart,
+        weekEnd,
+        syncedAt: nowIso,
+        updatedAt: nowIso,
+        rationale: 'Running excluded by Sztab directive.',
+        mode: 'live' as const,
+        sessions: [],
+        toolTrace,
+      },
+      sessions: [],
+      intervalsWorkouts: [],
+      toolTrace,
+      guardrailWarnings: [],
+    };
+  }
+
+  const allDays = Array.from({ length: 7 }, (_, i) => addDaysIsoServer(weekStart, i));
+  const availSet = new Set((directive.availableDays || []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)));
+  const candidateDays = availSet.size > 0 ? allDays.filter((d) => availSet.has(d)) : allDays;
+  const daysPool = candidateDays.length > 0 ? candidateDays : allDays;
+  const heavyLegSet = new Set(directive.heavyLegDates || []);
+  const isAmberOrRed = readiness.verdict !== 'GREEN';
+
+  const defaultCount =
+    directive.priorityTier === 'primary_peak' ? 5 : directive.priorityTier === 'secondary_build' ? 4 : 3;
+  const maxByHours =
+    directive.maxHours && directive.maxHours > 0 ? Math.max(1, Math.floor((directive.maxHours * 60) / 45)) : 7;
+  const targetSessions = Math.min(daysPool.length, directive.maxSessions ?? defaultCount, maxByHours);
+
+  const chosenDays: string[] = [];
+  if (targetSessions >= daysPool.length) {
+    chosenDays.push(...daysPool);
+  } else {
+    const step = daysPool.length / targetSessions;
+    for (let i = 0; i < targetSessions; i++) {
+      chosenDays.push(daysPool[Math.min(daysPool.length - 1, Math.floor(i * step))]);
+    }
+  }
+
+  const thresholdSecKm =
+    efficiency.vdot.thresholdPaceSecKm ||
+    (profile.physiology.thresholdPaceMps > 0 ? Math.round(1000 / profile.physiology.thresholdPaceMps) : 250);
+  const easyPaceSecKm = Math.round(thresholdSecKm * 1.24);
+  const vo2PaceSecKm = Math.round(thresholdSecKm * 0.93);
+  const easyHrTarget = `74-${Math.min(89, profile.physiology.easyHrCapPctLthr)}% LTHR`;
+  const thresholdPaceTarget = `${fmtPaceServer(thresholdSecKm - 4)}-${fmtPaceServer(thresholdSecKm + 4)}/km`;
+  const vo2PaceTarget = `${fmtPaceServer(vo2PaceSecKm - 4)}-${fmtPaceServer(vo2PaceSecKm + 4)}/km`;
+
+  const qualityDayIdx = chosenDays.findIndex((d) => !heavyLegSet.has(d));
+  const longDayIdx = chosenDays.length - 1;
+  const sessions: any[] = [];
+  const guardrailWarnings: string[] = [];
+
+  for (let i = 0; i < chosenDays.length; i++) {
+    const date = chosenDays[i];
+    const isQuality =
+      !isAmberOrRed &&
+      directive.priorityTier !== 'maintenance' &&
+      i === (qualityDayIdx >= 0 ? qualityDayIdx : 1) &&
+      chosenDays.length >= 3;
+    const isSecondaryQuality =
+      !isAmberOrRed &&
+      directive.priorityTier === 'primary_peak' &&
+      chosenDays.length >= 5 &&
+      i === 3 &&
+      !heavyLegSet.has(date);
+    const isLong = i === longDayIdx && chosenDays.length >= 2;
+
+    let name = 'Aerobic Base Run';
+    let modality = 'run_easy';
+    let intensity: 'low' | 'moderate' | 'high' = 'low';
+    let durationMin = 45;
+    let distanceKm = Number(((durationMin * 60) / easyPaceSecKm).toFixed(1));
+    let steps: any[] = [{ label: 'Easy aerobic', durationMin, targetType: 'hr', targetValue: easyHrTarget }];
+    let rationale = `Aerobic cap <=${profile.physiology.easyHrCapPctLthr}% LTHR (${profile.physiology.easyHrCapBpm} bpm).`;
+
+    if (isQuality) {
+      name = 'Threshold Cruise 4x6m';
+      modality = 'run_threshold';
+      intensity = 'high';
+      durationMin = 56;
+      distanceKm = 11.5;
+      steps = [
+        { label: 'Warmup', durationMin: 15, targetType: 'hr', targetValue: easyHrTarget },
+        { label: '4x Threshold', durationMin: 24, targetType: 'pace', targetValue: thresholdPaceTarget },
+        { label: 'Cooldown', durationMin: 12, targetType: 'hr', targetValue: easyHrTarget },
+      ];
+      rationale = `VDOT ${efficiency.vdot.current} threshold (${thresholdPaceTarget}) clear of heavy leg days.`;
+    } else if (isSecondaryQuality) {
+      name = 'VO2 Sharpening 5x3m';
+      modality = 'run_intervals';
+      intensity = 'high';
+      durationMin = 52;
+      distanceKm = 10.4;
+      steps = [
+        { label: 'Warmup', durationMin: 15, targetType: 'hr', targetValue: easyHrTarget },
+        { label: '5x 3m VO2', durationMin: 15, targetType: 'pace', targetValue: vo2PaceTarget },
+        { label: 'Cooldown', durationMin: 12, targetType: 'hr', targetValue: easyHrTarget },
+      ];
+      rationale = `Primary peak VO2 stimulus (${vo2PaceTarget}).`;
+    } else if (isLong) {
+      name = directive.priorityTier === 'primary_peak' ? 'Progressive Long Run' : 'Steady Long Run';
+      modality = 'run_long';
+      intensity = 'moderate';
+      durationMin = directive.priorityTier === 'primary_peak' ? 90 : directive.priorityTier === 'secondary_build' ? 75 : 60;
+      distanceKm = Number(((durationMin * 60) / easyPaceSecKm).toFixed(1));
+      steps = [
+        { label: 'Aerobic long', durationMin: Math.round(durationMin * 0.8), targetType: 'hr', targetValue: easyHrTarget },
+        {
+          label: 'Steady finish',
+          durationMin: Math.max(10, Math.round(durationMin * 0.2)),
+          targetType: 'pace',
+          targetValue: `${fmtPaceServer(thresholdSecKm + 15)}-${fmtPaceServer(thresholdSecKm + 25)}/km`,
+        },
+      ];
+      rationale = `Long aerobic run with HR cap <=${profile.physiology.easyHrCapPctLthr}% LTHR.`;
+    } else if (heavyLegSet.has(date) || isAmberOrRed) {
+      name = 'Recovery Flush Run';
+      modality = 'recovery';
+      intensity = 'low';
+      durationMin = 35;
+      distanceKm = Number(((durationMin * 60) / (easyPaceSecKm + 15)).toFixed(1));
+      steps = [{ label: 'Recovery easy', durationMin, targetType: 'hr', targetValue: `70-${Math.min(84, profile.physiology.easyHrCapPctLthr)}% LTHR` }];
+      rationale = heavyLegSet.has(date)
+        ? 'Downgraded to recovery flush due to Fieldwork heavy lower-body load.'
+        : `Downgraded due to ${readiness.verdict} readiness.`;
+    }
+
+    const description = steps
+      .map((s) => `- ${s.label} ${s.durationMin}m ${s.targetValue}`.trim())
+      .join('\n');
+    const validation = validateProposedWorkout({ date, name, description }, profile);
+    guardrailWarnings.push(...validation.warnings);
+
+    sessions.push({
+      id: `bt-${date}-${i + 1}`,
+      date,
+      slot: 'AM',
+      name,
+      modality,
+      durationMin,
+      distanceKm,
+      intensity,
+      description,
+      steps,
+      warnings: validation.warnings,
+      rationale,
+      externalId: `sztab-bt-${date}-${i + 1}`,
+    });
+  }
+
+  let coachSummary = `Live BiegaTak ${directive.priorityTier} microcycle: ${sessions.length} runs grounded in VDOT ${efficiency.vdot.current} & ${readiness.verdict} readiness.`;
+
+  // Optional live AI harness refinement (agy / aistudio / deepseek) when configured
+  const provider = params.provider || runtimeCfg.provider;
+  const activeModel = params.model || runtimeCfg.activeModel;
+  const canInvokeAi =
+    (provider === 'agy' && runtimeCfg.agyInstalled) ||
+    (provider === 'aistudio' && Boolean(runtimeCfg.geminiApiKey)) ||
+    (provider === 'deepseek' && Boolean(runtimeCfg.deepseekApiKey));
+
+  if (canInvokeAi) {
+    try {
+      let streamed = '';
+      await runCoachTurnStream({
+        message: `Briefly review this Sztab running directive (${directive.priorityTier}, ${weekStart}..${weekEnd}, ${sessions.length} runs, readiness ${readiness.verdict}, VDOT ${efficiency.vdot.current}) in 2 concise sentences. Constraints: ${(directive.peerConstraints || []).join('; ') || 'none'}.`,
+        provider,
+        model: activeModel,
+        crossAppContext: params.crossAppContext,
+        emit: (event, data) => {
+          if (event === 'delta' && typeof data?.text === 'string') {
+            streamed += data.text;
+          }
+        },
+      });
+      if (streamed.trim()) {
+        coachSummary = streamed.trim().slice(0, 600);
+        toolTrace.push({
+          name: `live_ai_harness_${provider}`,
+          args: { provider, model: activeModel },
+          summary: `Reviewed microcycle via ${provider} (${activeModel})`,
+        });
+      }
+    } catch {
+      // Non-fatal: deterministic coachScience plan remains valid
+    }
+  }
+
+  toolTrace.push({
+    name: 'validate_proposed_workouts',
+    args: { count: sessions.length },
+    summary: `Validated ${sessions.length} workouts (${guardrailWarnings.length} warnings)`,
+  });
+
+  const intervalsWorkouts = sessions.map((s) => ({
+    start_date_local: `${s.date}T${profile.schedule.weekdayRunTime || '07:00'}:00`,
+    category: 'WORKOUT' as const,
+    type: 'Run',
+    name: s.name,
+    description: s.description,
+    external_id: s.externalId,
+  }));
+
+  const nowIso = new Date().toISOString();
+  const plan = {
+    id: `sztab-run-${weekStart}`,
+    orchestratedBy: 'sztab' as const,
+    directiveId: directive.directiveId,
+    priorityTier: directive.priorityTier,
+    weekStart,
+    weekEnd,
+    syncedAt: nowIso,
+    updatedAt: nowIso,
+    rationale: coachSummary,
+    mode: 'live' as const,
+    sessions,
+    toolTrace,
+  };
+
+  return {
+    mode: 'live' as const,
+    provider,
+    plan,
+    sessions,
+    intervalsWorkouts,
+    toolTrace,
+    guardrailWarnings,
+  };
+}
+
+export async function commitOrchestratedWorkouts(
+  workouts: Array<{
+    start_date_local: string;
+    category?: 'WORKOUT';
+    type?: string;
+    name: string;
+    description: string;
+    external_id?: string;
+  }>,
+) {
+  const profile = getCoachProfile();
+  const warnings: string[] = [];
+  for (const w of workouts) {
+    const v = validateProposedWorkout(
+      { date: w.start_date_local.slice(0, 10), name: w.name, description: w.description },
+      profile,
+    );
+    warnings.push(...v.warnings);
+  }
+  const created = await upsertPlannedWorkouts(workouts);
+  return {
+    ok: true,
+    upsertedCount: created.length,
+    eventIds: created.map((c: any) => c.id),
+    events: created,
+    warnings,
+  };
+}

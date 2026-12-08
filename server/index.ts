@@ -60,6 +60,7 @@ import {
 } from './coachScience.js';
 import {
   approveCoachAction,
+  commitOrchestratedWorkouts,
   createCoachThread,
   deleteCoachThread,
   getCoachRuntimeConfig,
@@ -69,6 +70,7 @@ import {
   getPersonalCoachKeysStatus,
   listAvailableGeminiModels,
   listCoachThreads,
+  orchestrateRunningMicrocycle,
   rejectCoachAction,
   runCoachTurnStream,
   type CoachProvider,
@@ -912,6 +914,42 @@ app.post('/api/coach/memories', (req, res) => {
 app.delete('/api/coach/memories/:id', (req, res) => {
   deleteCoachMemory(Number(req.params.id));
   res.json({ ok: true });
+});
+
+app.post('/api/coach/orchestrate', async (req, res) => {
+  try {
+    const { directive, provider, model, crossAppContext } = req.body || {};
+    if (!directive || typeof directive !== 'object' || !directive.weekStart) {
+      res.status(400).json({ error: 'directive with weekStart is required' });
+      return;
+    }
+    const result = await orchestrateRunningMicrocycle({
+      directive,
+      provider:
+        provider === 'agy' || provider === 'aistudio' || provider === 'deepseek'
+          ? provider
+          : undefined,
+      model: typeof model === 'string' ? model : undefined,
+      crossAppContext: crossAppContext && typeof crossAppContext === 'object' ? crossAppContext : undefined,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to orchestrate running microcycle' });
+  }
+});
+
+app.post('/api/coach/orchestrate/commit', async (req, res) => {
+  try {
+    const { workouts } = req.body || {};
+    if (!Array.isArray(workouts) || workouts.length === 0) {
+      res.status(400).json({ error: 'workouts array is required' });
+      return;
+    }
+    const result = await commitOrchestratedWorkouts(workouts);
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to commit orchestrated workouts to Intervals.icu' });
+  }
 });
 
 if (!IS_PROD && process.env.BIEGATAK_DISABLE_MCP_PLUGIN !== 'true') {

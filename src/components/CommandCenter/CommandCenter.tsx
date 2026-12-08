@@ -7,6 +7,7 @@ import { FitnessWellnessPanel } from './FitnessWellnessPanel';
 import { VolumeTargetsPanel } from './VolumeTargetsPanel';
 import { BestEffortsPanel } from './BestEffortsPanel';
 import { ActivityTable } from './ActivityTable';
+import { SztabOrchestratedBanner } from '../SztabOrchestratedBanner';
 
 const GlobalMap = lazy(() => import('./GlobalMap').then((m) => ({ default: m.GlobalMap })));
 
@@ -132,6 +133,8 @@ export function CommandCenter({
           </span>
         </div>
       </section>
+
+      <SztabOrchestratedBanner />
 
       {/* Hero: Global 3D Route Map + Fitness & Readiness */}
       <section className="cc-hero">

@@ -319,6 +319,50 @@ export interface CoachDashboardResponse {
     avgHr: number | null;
   } | null;
   crossApp?: CrossAppContextSummary | null;
+  orchestratedPlan?: OrchestratedPlan | null;
+}
+
+export interface OrchestratedWorkoutStep {
+  label: string;
+  durationMin?: number;
+  distanceKm?: number;
+  targetType: 'pace' | 'hr' | 'free';
+  targetValue: string;
+  notes?: string;
+}
+
+export interface OrchestratedRunningSession {
+  id: string;
+  date: string;
+  slot?: 'AM' | 'PM';
+  name: string;
+  modality: 'run_easy' | 'run_threshold' | 'run_intervals' | 'run_long' | 'trail_run' | 'recovery';
+  durationMin: number;
+  distanceKm: number;
+  elevationGainM?: number;
+  intensity: 'low' | 'moderate' | 'high';
+  description: string;
+  steps: OrchestratedWorkoutStep[];
+  warnings?: string[];
+  rationale?: string;
+  externalId?: string;
+  committedToIntervals?: boolean;
+}
+
+export interface OrchestratedPlan {
+  id: string;
+  orchestratedBy: 'sztab';
+  directiveId?: string;
+  priorityTier: 'primary_peak' | 'secondary_build' | 'maintenance' | 'excluded';
+  weekStart: string;
+  weekEnd: string;
+  syncedAt: string;
+  updatedAt: string;
+  rationale: string;
+  mode: 'live' | 'snapshot' | 'byok';
+  sessions: OrchestratedRunningSession[];
+  toolTrace?: CoachToolTraceItem[];
+  committedEventIds?: number[];
 }
 
 export interface CrossAppLoadEvent {

@@ -30,6 +30,7 @@ import type {
 import { CoachActionCard } from './CoachActionCard';
 import { CoachBriefingRail } from './CoachBriefingRail';
 import { CoachMarkdown } from './CoachMarkdown';
+import { SztabOrchestratedBanner } from '../SztabOrchestratedBanner';
 
 interface CoachViewProps {
   units?: UnitSystem;
@@ -476,6 +477,8 @@ export function CoachView({
             </button>
           </div>
         </div>
+
+        <SztabOrchestratedBanner orchestratedPlan={dashboard?.orchestratedPlan} compact />
 
         {/* One-Click Scientific Routine Bar */}
         <div className="coach-routine-bar">
