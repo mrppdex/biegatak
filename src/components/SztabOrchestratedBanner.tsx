@@ -31,13 +31,27 @@ export function SztabOrchestratedBanner({
     const sync = () => setStoredPlan(getSnapshotOrchestratedPlan());
     sync();
     window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
+    window.addEventListener('biegatak:coach-store-updated', sync);
+    return () => {
+      window.removeEventListener('storage', sync);
+      window.removeEventListener('biegatak:coach-store-updated', sync);
+    };
   }, [orchestratedPlan]);
 
   const plan = orchestratedPlan ?? storedPlan;
   if (!plan || plan.orchestratedBy !== 'sztab') return null;
 
   const tierLabel = TIER_LABEL[plan.priorityTier] || plan.priorityTier;
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const MODALITY_LABEL: Record<string, string> = {
+    run_easy: 'Easy Run',
+    run_threshold: 'Threshold',
+    run_intervals: 'Intervals',
+    run_long: 'Long Run',
+    trail_run: 'Trail Run',
+    recovery: 'Recovery',
+  };
 
   return (
     <section
@@ -69,17 +83,9 @@ export function SztabOrchestratedBanner({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <span
-              className="pill"
-              style={{
-                background: 'rgba(245, 158, 11, 0.16)',
-                color: 'var(--accent-amber)',
-                borderColor: 'rgba(245, 158, 11, 0.4)',
-                fontWeight: 600,
-              }}
-            >
-              <Layers size={12} aria-hidden="true" style={{ marginRight: 4 }} />
-              Orchestrated by SZTAB
+            <span className="pill pill-sztab">
+              <Layers size={12} aria-hidden="true" />
+              SZTAB
             </span>
             <span className="pill mono" style={{ fontSize: '0.7rem' }}>
               {tierLabel}
@@ -118,38 +124,78 @@ export function SztabOrchestratedBanner({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
-              gap: '0.45rem',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: '0.55rem',
             }}
           >
-            {plan.sessions.map((s) => (
-              <div
-                key={s.id}
-                style={{
-                  border: '1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))',
-                  borderRadius: 8,
-                  padding: '0.45rem 0.6rem',
-                  background: 'rgba(15, 23, 42, 0.04)',
-                }}
-              >
+            {plan.sessions.map((s) => {
+              const isToday = s.date === todayIso;
+              const workStep = s.steps?.find((st) => st.targetType === 'pace') ?? s.steps?.[0];
+              const hrStep = s.steps?.find((st) => st.targetType === 'hr');
+              return (
                 <div
-                  className="mono"
+                  key={s.id}
                   style={{
-                    fontSize: '0.68rem',
-                    color: 'var(--text-muted)',
+                    border: isToday
+                      ? '1px solid rgba(245, 158, 11, 0.55)'
+                      : '1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))',
+                    borderRadius: 8,
+                    padding: '0.55rem 0.65rem',
+                    background: isToday ? 'rgba(245, 158, 11, 0.08)' : 'rgba(15, 23, 42, 0.04)',
                     display: 'flex',
-                    justifyContent: 'space-between',
+                    flexDirection: 'column',
+                    gap: '0.3rem',
                   }}
                 >
-                  <span>{s.date}</span>
-                  <span>{s.intensity.toUpperCase()}</span>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: '0.68rem',
+                      color: 'var(--text-muted)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.35rem',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      {s.date}
+                      {isToday && (
+                        <span className="pill pill-warn" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                          TODAY
+                        </span>
+                      )}
+                    </span>
+                    <span className="pill pill-sztab" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                      SZTAB
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</div>
+                  <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-secondary, var(--text-muted))' }}>
+                    {MODALITY_LABEL[s.modality] ?? s.modality} · {s.distanceKm} km · {s.durationMin}m · {s.intensity.toUpperCase()}
+                    {workStep?.targetValue ? ` · ${workStep.targetValue}` : ''}
+                    {hrStep?.targetValue && hrStep.targetValue !== workStep?.targetValue
+                      ? ` (${hrStep.targetValue})`
+                      : ''}
+                  </div>
+                  {s.steps && s.steps.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2 }}>
+                      {s.steps.slice(0, 4).map((st, idx) => (
+                        <div
+                          key={idx}
+                          className="mono"
+                          style={{ fontSize: '0.65rem', color: 'var(--text-muted)' }}
+                        >
+                          {idx + 1}. {st.label}
+                          {st.durationMin ? ` (${st.durationMin}m)` : ''}
+                          {st.targetValue ? ` · ${st.targetValue}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 600, marginTop: 2 }}>{s.name}</div>
-                <div className="mono" style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                  {s.durationMin}m · {s.distanceKm} km
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>

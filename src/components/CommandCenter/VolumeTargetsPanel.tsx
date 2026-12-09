@@ -1,13 +1,49 @@
-import { useMemo, useState } from 'react';
-import { Calendar, CheckCircle2, Target } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Calendar, CheckCircle2, ChevronDown, ChevronUp, Target } from 'lucide-react';
+import { getSnapshotOrchestratedPlan } from '../../data/snapshotCoach';
 import { formatDateDay, formatDistance, formatDistanceValue, formatElevation } from '../../lib/format';
-import type { ActivitySummary, CalendarEvent, RollupBucket, UnitSystem } from '../../types/intervals';
+import {
+  extractEventTargetSummary,
+  formatIntervalsWorkoutSteps,
+  type PlannedWorkoutStepView,
+} from '../../lib/intervalsSteps';
+import type { ActivitySummary, CalendarEvent, RollupBucket, RunSettings, UnitSystem } from '../../types/intervals';
+
+interface PlannedWorkoutItem {
+  id: string;
+  date: string;
+  name: string;
+  typeLabel: string;
+  distanceMeters?: number | null;
+  durationMin?: number | null;
+  targetSummary?: string | null;
+  description?: string | null;
+  pairedActivityId?: string | null;
+  compliance: number | null;
+  isSztab: boolean;
+  steps: PlannedWorkoutStepView[];
+}
+
+const MODALITY_LABELS: Record<string, string> = {
+  run_easy: 'Easy Run',
+  run_threshold: 'Threshold',
+  run_intervals: 'Intervals',
+  run_long: 'Long Run',
+  trail_run: 'Trail Run',
+  recovery: 'Recovery',
+};
+
+function getLocalTodayIso(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
 
 interface VolumeTargetsPanelProps {
   weekly: RollupBucket[];
   monthly: RollupBucket[];
   events: CalendarEvent[];
   activities: ActivitySummary[];
+  runSettings?: RunSettings | null;
   units: UnitSystem;
   onSelectRun: (id: string) => void;
 }
@@ -17,11 +53,25 @@ export function VolumeTargetsPanel({
   monthly,
   events,
   activities,
+  runSettings,
   units,
   onSelectRun,
 }: VolumeTargetsPanelProps) {
   const [period, setPeriod] = useState<'weekly' | 'monthly'>('weekly');
   const [metric, setMetric] = useState<'distance' | 'elevation' | 'load'>('distance');
+  const [workoutFilter, setWorkoutFilter] = useState<'upcoming' | 'all' | 'completed'>('upcoming');
+  const [expandedWorkoutId, setExpandedWorkoutId] = useState<string | null>(null);
+  const [orchestratedPlan, setOrchestratedPlan] = useState(() => getSnapshotOrchestratedPlan());
+
+  useEffect(() => {
+    const sync = () => setOrchestratedPlan(getSnapshotOrchestratedPlan());
+    window.addEventListener('storage', sync);
+    window.addEventListener('biegatak:coach-store-updated', sync);
+    return () => {
+      window.removeEventListener('storage', sync);
+      window.removeEventListener('biegatak:coach-store-updated', sync);
+    };
+  }, []);
 
   const buckets = period === 'weekly' ? weekly : monthly;
 
@@ -38,13 +88,116 @@ export function VolumeTargetsPanel({
     return Math.max(1, ...vals);
   }, [buckets, metric]);
 
-  const workoutEvents = useMemo(
-    () =>
-      events
-        .filter((e) => ['WORKOUT', 'RACE_A', 'RACE_B', 'RACE_C', 'TARGET'].includes(e.category))
-        .slice(0, 8),
-    [events]
+  const todayIso = getLocalTodayIso();
+
+  const plannedWorkouts = useMemo<PlannedWorkoutItem[]>(() => {
+    const byDate = new Map<string, PlannedWorkoutItem[]>();
+
+    for (const ev of events) {
+      if (!['WORKOUT', 'RACE_A', 'RACE_B', 'RACE_C', 'TARGET'].includes(ev.category)) continue;
+      const date = String(ev.start_date_local || '').slice(0, 10);
+      const paired = ev.paired_activity_id ? actById.get(ev.paired_activity_id) : null;
+      const comp = paired?.compliance != null ? Math.round(paired.compliance) : null;
+      const doc = ev.workout_doc;
+      const formatOpts = {
+        lthr: paired?.lthr ?? runSettings?.lthr,
+        thresholdPaceMps: paired?.threshold_pace ?? runSettings?.threshold_pace,
+      };
+      const steps = formatIntervalsWorkoutSteps(doc?.steps, formatOpts);
+
+      const durMin = doc?.duration && Number(doc.duration) > 0 ? Math.round(Number(doc.duration) / 60) : null;
+      const targetSummary = extractEventTargetSummary(ev, steps, formatOpts);
+
+      const item: PlannedWorkoutItem = {
+        id: String(ev.id),
+        date,
+        name: ev.name || ev.category,
+        typeLabel: ev.type || ev.category,
+        distanceMeters: doc?.distance ?? null,
+        durationMin: durMin,
+        targetSummary,
+        description: ev.description || doc?.description || null,
+        pairedActivityId: ev.paired_activity_id ?? null,
+        compliance: comp,
+        isSztab: false,
+        steps,
+      };
+      const arr = byDate.get(date) ?? [];
+      arr.push(item);
+      byDate.set(date, arr);
+    }
+
+    if (orchestratedPlan?.orchestratedBy === 'sztab' && Array.isArray(orchestratedPlan.sessions)) {
+      for (const s of orchestratedPlan.sessions) {
+        const steps: PlannedWorkoutStepView[] = (s.steps ?? []).map((st) => ({
+          label: st.label,
+          durationText: st.durationMin ? `${st.durationMin}m` : st.distanceKm ? `${st.distanceKm} km` : undefined,
+          targetText: st.targetValue,
+        }));
+        const targetSummary =
+          steps.find((st) => Boolean(st.targetText))?.targetText ||
+          (s.intensity === 'high' ? '94-100% LTHR' : '72-88% LTHR');
+        const szItem: PlannedWorkoutItem = {
+          id: `sztab-${s.id}`,
+          date: s.date,
+          name: s.name,
+          typeLabel: MODALITY_LABELS[s.modality] ?? s.modality,
+          distanceMeters: Math.round(s.distanceKm * 1000),
+          durationMin: s.durationMin,
+          targetSummary,
+          description: s.rationale || s.description,
+          pairedActivityId: null,
+          compliance: null,
+          isSztab: true,
+          steps,
+        };
+        const existing = byDate.get(s.date);
+        if (existing && existing.length > 0 && !existing[0].pairedActivityId) {
+          existing[0] = {
+            ...existing[0],
+            name: szItem.name,
+            typeLabel: szItem.typeLabel,
+            distanceMeters: szItem.distanceMeters ?? existing[0].distanceMeters,
+            durationMin: szItem.durationMin ?? existing[0].durationMin,
+            targetSummary: szItem.targetSummary || existing[0].targetSummary,
+            description: szItem.description || existing[0].description,
+            isSztab: true,
+            steps: szItem.steps.length > 0 ? szItem.steps : existing[0].steps,
+          };
+        } else {
+          byDate.set(s.date, [...(existing ?? []), szItem]);
+        }
+      }
+    }
+
+    return Array.from(byDate.values())
+      .flat()
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [events, actById, orchestratedPlan]);
+
+  const todayWorkouts = useMemo(
+    () => plannedWorkouts.filter((w) => w.date === todayIso),
+    [plannedWorkouts, todayIso],
   );
+
+  const upcomingWorkouts = useMemo(
+    () => plannedWorkouts.filter((w) => w.date >= todayIso && !w.pairedActivityId),
+    [plannedWorkouts, todayIso],
+  );
+
+  const completedWorkouts = useMemo(
+    () =>
+      plannedWorkouts
+        .filter((w) => Boolean(w.pairedActivityId) || w.compliance != null)
+        .sort((a, b) => b.date.localeCompare(a.date)),
+    [plannedWorkouts],
+  );
+
+  const visibleWorkouts = useMemo(() => {
+    if (workoutFilter === 'upcoming') return upcomingWorkouts;
+    if (workoutFilter === 'completed') return completedWorkouts;
+    return plannedWorkouts;
+  }, [workoutFilter, upcomingWorkouts, completedWorkouts, plannedWorkouts]);
 
   return (
     <div className="card">
@@ -149,74 +302,229 @@ export function VolumeTargetsPanel({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              marginBottom: '0.5rem',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+              marginBottom: '0.6rem',
             }}
           >
             <span className="card-eyebrow" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
               <Target size={12} /> Intervals.icu Planned Workouts &amp; Compliance
             </span>
-            <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-              {events.filter((e) => e.category === 'WORKOUT').length} scheduled
-            </span>
+            <div className="map-chip-group" style={{ background: 'var(--bg-canvas)' }}>
+              <button
+                type="button"
+                className={`map-chip ${workoutFilter === 'upcoming' ? 'active' : ''}`}
+                onClick={() => setWorkoutFilter('upcoming')}
+              >
+                Today &amp; Upcoming ({upcomingWorkouts.length})
+              </button>
+              <button
+                type="button"
+                className={`map-chip ${workoutFilter === 'all' ? 'active' : ''}`}
+                onClick={() => setWorkoutFilter('all')}
+              >
+                All ({plannedWorkouts.length})
+              </button>
+              <button
+                type="button"
+                className={`map-chip ${workoutFilter === 'completed' ? 'active' : ''}`}
+                onClick={() => setWorkoutFilter('completed')}
+              >
+                Completed ({completedWorkouts.length})
+              </button>
+            </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: 205, overflowY: 'auto' }}>
-            {workoutEvents.length === 0 ? (
+          {/* Pinned Today's Workout Card */}
+          <div
+            style={{
+              marginBottom: '0.65rem',
+              padding: '0.65rem 0.8rem',
+              borderRadius: 10,
+              border: '1px solid rgba(245, 158, 11, 0.42)',
+              background: 'rgba(245, 158, 11, 0.08)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span className="mono" style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--accent-amber)' }}>
+                PLANNED TODAY · {todayIso}
+              </span>
+              {todayWorkouts[0]?.isSztab && (
+                <span className="pill pill-sztab" style={{ padding: '0.08rem 0.45rem', fontSize: '0.62rem' }}>
+                  SZTAB
+                </span>
+              )}
+            </div>
+            {todayWorkouts.length > 0 ? (
+              todayWorkouts.map((tw) => (
+                <div key={`pinned-${tw.id}`} style={{ marginTop: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.84rem' }}>{tw.name}</strong>
+                    <span className="pill pill-neutral" style={{ padding: '0.06rem 0.4rem', fontSize: '0.64rem' }}>
+                      {tw.typeLabel}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: '0.7rem', color: 'var(--text-secondary)', marginTop: 3, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    {tw.distanceMeters ? <span>{formatDistance(tw.distanceMeters, units, 1)}</span> : null}
+                    {tw.durationMin ? <span>{tw.durationMin}m</span> : null}
+                    {tw.targetSummary ? <span>Target: {tw.targetSummary}</span> : null}
+                  </div>
+                  {tw.steps.length > 0 && (
+                    <div className="mono" style={{ fontSize: '0.66rem', color: 'var(--text-muted)', marginTop: 4 }}>
+                      {tw.steps.slice(0, 4).map((st, idx) => `${idx + 1}. ${st.label}${st.durationText ? ` (${st.durationText})` : ''}${st.targetText ? ` @ ${st.targetText}` : ''}`).join(' → ')}
+                    </div>
+                  )}
+                </div>
+              ))
+            ) : (
+              <div style={{ marginTop: 4, fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                No run scheduled today.
+                {upcomingWorkouts[0] ? (
+                  <span className="mono" style={{ marginLeft: 6, color: 'var(--text-muted)' }}>
+                    Next: {upcomingWorkouts[0].date} — {upcomingWorkouts[0].name}
+                    {upcomingWorkouts[0].distanceMeters
+                      ? ` (${formatDistance(upcomingWorkouts[0].distanceMeters, units, 1)})`
+                      : ''}
+                  </span>
+                ) : null}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', maxHeight: 340, overflowY: 'auto' }}>
+            {visibleWorkouts.length === 0 ? (
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                No planned workouts or races found in your Intervals.icu calendar window.
+                No planned workouts or races found for this filter.
               </div>
             ) : (
-              workoutEvents.map((ev) => {
-                const paired = ev.paired_activity_id ? actById.get(ev.paired_activity_id) : null;
-                const comp = paired?.compliance != null ? Math.round(paired.compliance) : null;
-                const isHit = comp != null && comp >= 88 && comp <= 115;
+              visibleWorkouts.map((w) => {
+                const isHit = w.compliance != null && w.compliance >= 88 && w.compliance <= 115;
+                const isExpanded = expandedWorkoutId === w.id;
+                const isToday = w.date === todayIso;
 
                 return (
-                  <button
-                    key={ev.id}
-                    type="button"
-                    disabled={!ev.paired_activity_id}
-                    onClick={() => ev.paired_activity_id && onSelectRun(ev.paired_activity_id)}
+                  <div
+                    key={`${w.id}-${w.date}`}
                     style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.65rem',
-                      width: '100%',
-                      minBlockSize: 'var(--target-size)',
-                      textAlign: 'left',
-                      padding: '0.5rem 0.65rem',
                       borderRadius: 8,
-                      background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      cursor: ev.paired_activity_id ? 'pointer' : 'default',
+                      background: isToday ? 'rgba(245, 158, 11, 0.06)' : 'var(--bg-elevated)',
+                      border: isToday ? '1px solid rgba(245, 158, 11, 0.45)' : '1px solid var(--border-subtle)',
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '0.8rem', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {ev.name || ev.category}
+                    <button
+                      type="button"
+                      onClick={() => setExpandedWorkoutId(isExpanded ? null : w.id)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.65rem',
+                        width: '100%',
+                        minBlockSize: 'var(--target-size)',
+                        textAlign: 'left',
+                        padding: '0.5rem 0.65rem',
+                        background: 'transparent',
+                        border: 'none',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {w.isSztab && (
+                            <span className="pill pill-sztab" style={{ padding: '0.06rem 0.4rem', fontSize: '0.6rem' }}>
+                              SZTAB
+                            </span>
+                          )}
+                          {isToday && (
+                            <span className="pill pill-warn" style={{ padding: '0.06rem 0.4rem', fontSize: '0.6rem' }}>
+                              TODAY
+                            </span>
+                          )}
+                          <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                            {w.name}
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: '0.66rem', color: 'var(--text-muted)', display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                          <span>
+                            <Calendar size={10} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+                            {formatDateDay(w.date)}
+                          </span>
+                          <span>{w.typeLabel}</span>
+                          {w.distanceMeters ? <span>{formatDistance(w.distanceMeters, units, 1)}</span> : null}
+                          {w.durationMin ? <span>{w.durationMin}m</span> : null}
+                          {w.targetSummary ? <span>{w.targetSummary}</span> : null}
+                        </div>
                       </div>
-                      <div className="mono" style={{ fontSize: '0.66rem', color: 'var(--text-muted)', display: 'flex', gap: 8 }}>
-                        <span>
-                          <Calendar size={10} style={{ marginRight: 3, verticalAlign: '-1px' }} />
-                          {formatDateDay(ev.start_date_local)}
-                        </span>
-                        {ev.workout_doc?.distance ? (
-                          <span>Plan {formatDistance(ev.workout_doc.distance, units, 1)}</span>
-                        ) : null}
-                      </div>
-                    </div>
 
-                    {comp != null ? (
-                      <span className={`pill ${isHit ? 'pill-hit' : 'pill-warn'}`}>
-                        <CheckCircle2 size={11} /> {comp}%
-                      </span>
-                    ) : ev.paired_activity_id ? (
-                      <span className="pill pill-cool">Completed</span>
-                    ) : (
-                      <span className="pill pill-neutral">Planned</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        {w.compliance != null ? (
+                          <span className={`pill ${isHit ? 'pill-hit' : 'pill-warn'}`}>
+                            <CheckCircle2 size={11} /> {w.compliance}%
+                          </span>
+                        ) : w.pairedActivityId ? (
+                          <span className="pill pill-cool">Completed</span>
+                        ) : (
+                          <span className="pill pill-neutral">Planned</span>
+                        )}
+                        {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div
+                        style={{
+                          borderTop: '1px solid var(--border-subtle)',
+                          padding: '0.55rem 0.65rem',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.4rem',
+                          fontSize: '0.75rem',
+                        }}
+                      >
+                        {w.description && (
+                          <div style={{ color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                            {w.description}
+                          </div>
+                        )}
+                        {w.steps.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            {w.steps.map((st, idx) => (
+                              <div
+                                key={idx}
+                                className="mono"
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  fontSize: '0.68rem',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                <span>
+                                  {idx + 1}. {st.label}
+                                </span>
+                                <span style={{ color: 'var(--text-muted)' }}>
+                                  {[st.durationText, st.targetText].filter(Boolean).join(' · ')}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {w.pairedActivityId && (
+                          <div>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ height: 26, padding: '0 0.55rem', fontSize: '0.7rem' }}
+                              onClick={() => onSelectRun(w.pairedActivityId!)}
+                            >
+                              Open Completed Run
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-                  </button>
+                  </div>
                 );
               })
             )}

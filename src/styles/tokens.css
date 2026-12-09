@@ -811,6 +811,13 @@ select:focus-visible,
   border-color: var(--border-subtle);
 }
 
+.pill-sztab {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--accent-amber);
+  border-color: rgba(245, 158, 11, 0.42);
+  font-weight: 700;
+}
+
 /* ==========================================================================
    Command Center Layout
    ========================================================================== */

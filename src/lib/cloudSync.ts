@@ -172,6 +172,7 @@ function writeLocalSnapshot(snap: any): void {
   if (snap.coachStore && typeof snap.coachStore === 'object') {
     try {
       window.localStorage.setItem(COACH_STORE_KEY, JSON.stringify(snap.coachStore));
+      window.dispatchEvent(new Event('biegatak:coach-store-updated'));
     } catch {
       // ignore
     }

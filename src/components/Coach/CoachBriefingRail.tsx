@@ -390,13 +390,28 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
 
             <div className="coach-rail-section">
               <div className="card-eyebrow">Upcoming Planned Workouts</div>
-              {upcomingEvents.length === 0 ? (
+              {upcomingEvents.length === 0 && !(dashboard.orchestratedPlan?.sessions?.length) ? (
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                   No upcoming workouts cached. Click Sync to refresh.
                 </div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                  {upcomingEvents.slice(0, 8).map((ev) => (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: 260, overflowY: 'auto' }}>
+                  {(dashboard.orchestratedPlan?.sessions ?? []).map((s) => (
+                    <div key={`sz-${s.id}`} className="coach-event-row">
+                      <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--accent-amber)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{s.date}</span>
+                        <span className="pill pill-sztab" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                          SZTAB
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</div>
+                      <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                        {s.distanceKm} km · {s.durationMin}m · {s.intensity.toUpperCase()}
+                        {s.steps?.[0]?.targetValue ? ` · ${s.steps[0].targetValue}` : ''}
+                      </div>
+                    </div>
+                  ))}
+                  {upcomingEvents.map((ev) => (
                     <div key={ev.id} className="coach-event-row">
                       <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--accent-cobalt)' }}>
                         {ev.startDateLocal.slice(0, 16).replace('T', ' ')}
