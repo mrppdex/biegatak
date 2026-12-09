@@ -365,10 +365,39 @@ export interface OrchestratedPlan {
   committedEventIds?: number[];
 }
 
+export type CrossAppPeerApp = 'fieldwork' | 'biegatak' | 'cruxlab' | 'sztab';
+
+export interface FieldworkLoadEventMetadata {
+  muscleSets?: Record<string, number>;
+  eccentricLoad?: number;
+  cnsLoad?: number;
+  tendonLoad?: number;
+  difficultyScalePct?: number;
+  averageDifficulty?: number;
+  concurrentRunCautionHours?: number;
+  methodsCited?: string[];
+  [key: string]: unknown;
+}
+
+export interface SztabStrengthPlanSummary {
+  planId?: string;
+  directiveId?: string;
+  weekStart?: string;
+  weekEnd?: string;
+  priorityTier?: 'primary_peak' | 'secondary_build' | 'maintenance' | 'excluded';
+  plannedSessions?: number;
+  heavyLegDates?: string[];
+  cautionHours?: number;
+  focusMuscles?: string[];
+  difficultyScalePct?: number;
+  rationale?: string;
+  updatedAt?: string;
+}
+
 export interface CrossAppLoadEvent {
   id?: string;
-  sourceApp?: 'fieldwork' | 'biegatak' | 'cruxlab';
-  source_app?: 'fieldwork' | 'biegatak' | 'cruxlab';
+  sourceApp?: CrossAppPeerApp;
+  source_app?: CrossAppPeerApp;
   externalEventId?: string;
   external_event_id?: string;
   occurredAt?: string;
@@ -395,13 +424,13 @@ export interface CrossAppLoadEvent {
   elevation_gain_m?: number | null;
   soreness?: Record<string, number>;
   summary?: string;
-  metadata?: Record<string, unknown>;
+  metadata?: FieldworkLoadEventMetadata | Record<string, unknown>;
 }
 
 export interface CrossAppPeerNote {
   id: string;
-  from_app: 'fieldwork' | 'biegatak' | 'cruxlab';
-  to_app: 'fieldwork' | 'biegatak' | 'cruxlab';
+  from_app: CrossAppPeerApp;
+  to_app: CrossAppPeerApp;
   category:
     | 'fatigue_warning'
     | 'volume_adjustment'
@@ -419,9 +448,9 @@ export interface CrossAppPeerNote {
 }
 
 export interface CrossAppContextSummary {
-  app: 'fieldwork' | 'biegatak' | 'cruxlab';
-  peerApp?: 'fieldwork' | 'biegatak' | 'cruxlab';
-  peerApps?: Array<'fieldwork' | 'biegatak' | 'cruxlab'>;
+  app: CrossAppPeerApp;
+  peerApp?: CrossAppPeerApp;
+  peerApps?: CrossAppPeerApp[];
   days?: number;
   generatedAt?: string;
   recentLoad: CrossAppLoadEvent[];
@@ -450,4 +479,5 @@ export interface CrossAppContextSummary {
   };
   activePeerNotes: CrossAppPeerNote[];
   recentSentNotes?: CrossAppPeerNote[];
+  strengthPlanSummary?: SztabStrengthPlanSummary | null;
 }

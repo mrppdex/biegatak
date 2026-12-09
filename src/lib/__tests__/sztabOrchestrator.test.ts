@@ -4,8 +4,15 @@ import {
   proposeRunningMicrocycle,
   validateRunningWorkoutSteps,
 } from '../sztabOrchestrator.ts';
-import { mergeBiegatakLocalAndRemote } from '../crossAppCoach.ts';
+import { applyCrossAppToReadiness, mergeBiegatakLocalAndRemote } from '../crossAppCoach.ts';
 import { getSnapshotCoachDashboard } from '../../data/snapshotCoach.ts';
+import type {
+  CrossAppContextSummary,
+  CrossAppLoadEvent,
+  CrossAppPeerNote,
+  FieldworkLoadEventMetadata,
+  SztabStrengthPlanSummary,
+} from '../../types/coach.ts';
 
 describe('BiegaTak Sztab orchestrator & coachStore.orchestratedPlan sync', () => {
   it('proposes a structured running microcycle with Intervals.icu steps and tool trace in snapshot mode', async () => {
@@ -120,5 +127,121 @@ describe('BiegaTak Sztab orchestrator & coachStore.orchestratedPlan sync', () =>
 
     assert.equal(merged.coachStore.orchestratedPlan.priorityTier, 'primary_peak');
     assert.equal(merged.coachStore.orchestratedPlan.rationale, 'Newer Sztab plan');
+  });
+
+  it('handles Fieldwork heavy-eccentric load metadata and Sztab peer notes in readiness & microcycle orchestration', async () => {
+    const baseDash = getSnapshotCoachDashboard();
+    const nowMs = Date.parse('2026-12-08T08:00:00Z');
+
+    const fieldworkMetadata: FieldworkLoadEventMetadata = {
+      muscleSets: { quads: 6, hamstrings: 5.5, glutes: 5, calves_achilles: 3 },
+      eccentricLoad: 4.5,
+      cnsLoad: 4.2,
+      tendonLoad: 3.8,
+      difficultyScalePct: 20,
+      averageDifficulty: 7.4,
+      concurrentRunCautionHours: 48,
+      methodsCited: ['banister_fitness_fatigue', 'wilson_concurrent_interference'],
+    };
+
+    const heavyEccentricEvent: CrossAppLoadEvent = {
+      id: 'fw-ecc-1',
+      sourceApp: 'fieldwork',
+      externalEventId: 'fw-session-2026-12-07',
+      occurredAt: '2026-12-07T18:00:00Z',
+      localDate: '2026-12-07',
+      durationMin: 68,
+      modality: 'lower_eccentric_strength',
+      rpe: 8.5,
+      loadScore: 82,
+      lowerBodyLoad: 84,
+      upperBodyLoad: 12,
+      fingerLoad: 0,
+      cardioLoad: 24,
+      summary: 'Heavy eccentric lower-body strength (RDLs + Nordic curls + split squats)',
+      metadata: fieldworkMetadata,
+    };
+
+    const sztabNote: CrossAppPeerNote = {
+      id: 'note-sztab-1',
+      from_app: 'sztab',
+      to_app: 'biegatak',
+      category: 'fatigue_warning',
+      priority: 'high',
+      message: 'Fieldwork logged heavy eccentric lower-body session (48h run caution); protect threshold quality.',
+      created_at: '2026-12-07T18:30:00Z',
+      expires_at: '2026-12-09T18:30:00Z',
+    };
+
+    const strengthPlanSummary: SztabStrengthPlanSummary = {
+      planId: 'sztab-str-2026-12-07',
+      directiveId: 'dir-2026-w50',
+      weekStart: '2026-12-07',
+      weekEnd: '2026-12-13',
+      priorityTier: 'secondary_build',
+      plannedSessions: 3,
+      heavyLegDates: ['2026-12-07', '2026-12-10'],
+      cautionHours: 48,
+      focusMuscles: ['quads', 'hamstrings', 'glutes'],
+      difficultyScalePct: 20,
+    };
+
+    const crossAppContext: CrossAppContextSummary = {
+      app: 'biegatak',
+      peerApp: 'sztab',
+      peerApps: ['fieldwork', 'cruxlab', 'sztab'],
+      days: 14,
+      recentLoad: [heavyEccentricEvent],
+      peerLoad: [heavyEccentricEvent],
+      activePeerNotes: [sztabNote],
+      strengthPlanSummary,
+    };
+
+    const adjustedReadiness = applyCrossAppToReadiness(
+      { ...baseDash.readiness, verdict: 'GREEN', reasons: [] },
+      crossAppContext,
+      nowMs,
+    );
+
+    assert.equal(adjustedReadiness.verdict, 'AMBER');
+    assert.ok(
+      adjustedReadiness.reasons.some((r) => r.includes('heavy eccentric lower-body session')),
+      'Expected Sztab high-priority fatigue_warning note in readiness reasons',
+    );
+    assert.ok(
+      adjustedReadiness.recentCrossTraining48h.some((c) => c.id === 'fw-fw-session-2026-12-07'),
+      'Expected Fieldwork heavy-eccentric session in recentCrossTraining48h',
+    );
+
+    const res = await proposeRunningMicrocycle(
+      {
+        directiveId: strengthPlanSummary.directiveId,
+        weekStart: '2026-12-07',
+        priorityTier: 'primary_peak',
+        maxSessions: 5,
+        heavyLegDates: strengthPlanSummary.heavyLegDates,
+        mode: 'snapshot',
+        persistToStore: false,
+      },
+      {
+        dashboard: {
+          ...baseDash,
+          readiness: adjustedReadiness,
+          crossApp: crossAppContext,
+        },
+        crossAppContext,
+      },
+    );
+
+    assert.equal(res.sessions.length, 5);
+    assert.equal(res.guardrailWarnings.length, 0);
+    assert.ok(
+      res.sessions.every((s) => s.intensity !== 'high'),
+      'Expected AMBER readiness from Fieldwork eccentric load + Sztab note to suppress high-intensity runs',
+    );
+    assert.equal(
+      (heavyEccentricEvent.metadata as FieldworkLoadEventMetadata).concurrentRunCautionHours,
+      48,
+    );
   });
 });
