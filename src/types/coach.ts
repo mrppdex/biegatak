@@ -22,6 +22,18 @@ export interface CoachGoal {
   targetLabel: string;
   targetPaceSecKm: number;
   horizon: string;
+  targetDate?: string;
+  priority?: 'A' | 'B' | 'C';
+}
+
+export interface CoachAbilitiesProfile {
+  recentRaceDistanceKm?: number;
+  recentRaceTimeSec?: number;
+  recentRaceDate?: string;
+  weeklyKmCap?: number;
+  maxLongRunKm?: number;
+  maxLongRunMin?: number;
+  updatedAt?: string;
 }
 
 export interface CoachProfile {
@@ -33,6 +45,7 @@ export interface CoachProfile {
     timezone: string;
   };
   goals: CoachGoal[];
+  abilities?: CoachAbilitiesProfile;
   schedule: {
     weekdayRunTime: string;
     weekendRunTime: string;
@@ -320,6 +333,7 @@ export interface CoachDashboardResponse {
   } | null;
   crossApp?: CrossAppContextSummary | null;
   orchestratedPlan?: OrchestratedPlan | null;
+  pendingSztabPlan?: PendingSztabPlan | null;
 }
 
 export interface OrchestratedWorkoutStep {
@@ -394,6 +408,58 @@ export interface SztabStrengthPlanSummary {
   updatedAt?: string;
 }
 
+export type SztabSessionDecision = 'pending' | 'accepted' | 'rejected';
+
+export interface PendingSztabPlan extends OrchestratedPlan {
+  proposalId: string;
+  pushedAt: string;
+  decisions?: Record<string, SztabSessionDecision>;
+}
+
+export interface SharedCalendarSession {
+  id: string;
+  proposalId?: string;
+  sport: 'biegatak' | 'fieldwork' | 'cruxlab';
+  trackId?: string;
+  date: string;
+  slot?: string;
+  startTime?: string;
+  durationMin: number;
+  title: string;
+  focusLabel?: string;
+  intensity?: string;
+  specSummary?: string;
+  orchestratedBy?: string;
+  acceptanceStatus: 'pending' | 'accepted' | 'rejected' | 'active';
+  status?: 'pending' | 'accepted' | 'rejected' | 'active';
+  completed?: boolean;
+  deepLink: string;
+}
+
+export interface SharedCalendarPayload {
+  updatedAt: string;
+  weekStartIso: string;
+  proposalId?: string;
+  sessions: SharedCalendarSession[];
+}
+
+export interface SztabAcceptanceLedgerEntry {
+  sessionId: string;
+  proposalId: string;
+  sport: string;
+  date: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  decidedAt: string;
+}
+
+export interface SharedMemoryItem {
+  id: string;
+  source: string;
+  category: string;
+  fact: string;
+  createdAt: string;
+  updatedAt: string;
+}
 export interface CrossAppLoadEvent {
   id?: string;
   sourceApp?: CrossAppPeerApp;

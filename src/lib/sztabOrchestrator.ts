@@ -1,4 +1,7 @@
-import { getSnapshotCoachDashboard, setSnapshotOrchestratedPlan } from '../data/snapshotCoach';
+import {
+  getSnapshotCoachDashboard,
+  setSnapshotPendingSztabPlan,
+} from '../data/snapshotCoach';
 import { loadRuntimeConfig, normalizeBackendUrl } from './runtimeConfig';
 import type {
   CoachDashboardResponse,
@@ -71,6 +74,106 @@ function formatPaceMinSec(secPerKm: number): string {
   const min = Math.floor(clamped / 60);
   const sec = clamped % 60;
   return `${min}:${String(sec).padStart(2, '0')}`;
+}
+
+function parsePaceToSecKm(token: string): number | null {
+  const m = token.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const min = Number(m[1]);
+  const sec = Number(m[2]);
+  if (!Number.isFinite(min) || !Number.isFinite(sec) || sec >= 60) return null;
+  return min * 60 + sec;
+}
+
+export function resolveThresholdSecKm(profile: CoachProfile): number {
+  if (profile.physiology.thresholdPaceMps > 0) {
+    return Math.round(1000 / profile.physiology.thresholdPaceMps);
+  }
+  const vdot = profile.physiology.vdotEstimate;
+  if (vdot > 0) {
+    const vo2T = vdot * 0.88;
+    const vMMin = (-0.182258 + Math.sqrt(0.182258 ** 2 + 4 * 0.000104 * (4.6 + vo2T))) / (2 * 0.000104);
+    if (vMMin > 0) return Math.round(60000 / vMMin);
+  }
+  return 250;
+}
+
+/**
+ * Hard pace ceiling grounded strictly in verified current fitness (never aspirational goal pace).
+ * - Reps / VO2: >= thresholdSecKm * 0.88
+ * - Threshold / Tempo: >= thresholdSecKm * 0.98
+ * - Easy / Long / Recovery: >= thresholdSecKm * 1.18
+ */
+export function enforceCurrentAbilityPaceCeiling(
+  session: OrchestratedRunningSession,
+  profile: CoachProfile,
+): OrchestratedRunningSession {
+  const thresholdSecKm = resolveThresholdSecKm(profile);
+  const warnings = [...(session.warnings || [])];
+  let adjusted = false;
+
+  const nextSteps = (session.steps || []).map((step) => {
+    if (step.targetType !== 'pace') return step;
+    const labelText = `${step.label} ${session.name}`.toLowerCase();
+    let factor = 1.18;
+    if (
+      session.modality === 'run_intervals' ||
+      /\b(rep|reps|vo2|interval|intervals|sharpen|400m|800m|1km)\b/i.test(labelText)
+    ) {
+      factor = 0.88;
+    } else if (
+      session.modality === 'run_threshold' ||
+      /\b(threshold|tempo|cruise|steady finish)\b/i.test(labelText)
+    ) {
+      factor = 0.98;
+    }
+    if (/\b(warmup|warm-up|warm|cooldown|cool-down|cool|easy|recovery|aerobic)\b/i.test(step.label)) {
+      factor = 1.18;
+    }
+
+    const minAllowedSecKm = Math.round(thresholdSecKm * factor);
+    const rangeMatch = step.targetValue.match(/(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*\/km/i);
+    if (rangeMatch) {
+      const lo = parsePaceToSecKm(rangeMatch[1]);
+      const hi = parsePaceToSecKm(rangeMatch[2]);
+      if (lo !== null && hi !== null && lo < minAllowedSecKm) {
+        adjusted = true;
+        const clampedLo = minAllowedSecKm;
+        const clampedHi = Math.max(hi, clampedLo + 6);
+        return {
+          ...step,
+          targetValue: `${formatPaceMinSec(clampedLo)}-${formatPaceMinSec(clampedHi)}/km`,
+        };
+      }
+      return step;
+    }
+
+    const singleMatch = step.targetValue.match(/(\d{1,2}:\d{2})\s*\/km/i);
+    if (singleMatch) {
+      const sec = parsePaceToSecKm(singleMatch[1]);
+      if (sec !== null && sec < minAllowedSecKm) {
+        adjusted = true;
+        return {
+          ...step,
+          targetValue: `${formatPaceMinSec(minAllowedSecKm)}/km`,
+        };
+      }
+    }
+    return step;
+  });
+
+  if (adjusted) {
+    warnings.push(
+      `Pace ceiling enforced from current fitness (threshold ${formatPaceMinSec(thresholdSecKm)}/km): clamped faster-than-current-ability targets.`,
+    );
+  }
+
+  return {
+    ...session,
+    steps: nextSteps,
+    description: nextSteps.length > 0 ? formatStepsToIntervalsDescription(nextSteps) : session.description,
+    warnings: Array.from(new Set(warnings)),
+  };
 }
 
 /**
@@ -322,10 +425,7 @@ export function buildDeterministicRunningMicrocycle(
     }
 
     const description = formatStepsToIntervalsDescription(steps);
-    const validation = validateRunningWorkoutSteps({ date, name, description }, profile, readiness);
-    guardrailWarnings.push(...validation.warnings);
-
-    sessions.push({
+    const rawSession: OrchestratedRunningSession = {
       id: `bt-${date}-${i + 1}`,
       date,
       slot: 'AM',
@@ -336,10 +436,19 @@ export function buildDeterministicRunningMicrocycle(
       intensity,
       description,
       steps,
-      warnings: validation.warnings,
+      warnings: [],
       rationale,
       externalId: `sztab-bt-${date}-${i + 1}`,
-    });
+    };
+    const ceiled = enforceCurrentAbilityPaceCeiling(rawSession, profile);
+    const revalidated = validateRunningWorkoutSteps(
+      { date: ceiled.date, name: ceiled.name, description: ceiled.description },
+      profile,
+      readiness,
+    );
+    ceiled.warnings = Array.from(new Set([...(ceiled.warnings || []), ...revalidated.warnings]));
+    guardrailWarnings.push(...(ceiled.warnings || []));
+    sessions.push(ceiled);
   }
 
   toolTrace.push({
@@ -417,7 +526,11 @@ export async function proposeRunningMicrocycle(
       if (res.ok) {
         const data = (await res.json()) as ProposeRunningMicrocycleResult;
         if (directive.persistToStore !== false && data?.plan) {
-          setSnapshotOrchestratedPlan(data.plan);
+          setSnapshotPendingSztabPlan({
+            ...data.plan,
+            proposalId: data.plan.directiveId || data.plan.id,
+            pushedAt: data.plan.syncedAt || new Date().toISOString(),
+          });
         }
         return data;
       }
@@ -438,11 +551,119 @@ export async function proposeRunningMicrocycle(
   const resolvedMode: 'snapshot' | 'byok' =
     requestedMode === 'byok' || (requestedMode === 'auto' && hasByok) ? 'byok' : 'snapshot';
 
-  const result = buildDeterministicRunningMicrocycle(directive, dash, resolvedMode);
+  let result = buildDeterministicRunningMicrocycle(directive, dash, resolvedMode);
+
+  if (resolvedMode === 'byok' && result.sessions.length > 0 && (cfg.geminiApiKey || cfg.deepseekApiKey)) {
+    try {
+      const tailored = await tailorSessionsWithByok(result.sessions, directive, dash, cfg);
+      if (tailored && tailored.length === result.sessions.length) {
+        const ceiledSessions = tailored.map((s) => enforceCurrentAbilityPaceCeiling(s, dash.profile));
+        const warnings = ceiledSessions.flatMap((s) => s.warnings || []);
+        result = {
+          ...result,
+          sessions: ceiledSessions,
+          plan: { ...result.plan, sessions: ceiledSessions },
+          intervalsWorkouts: ceiledSessions.map((s) => ({
+            start_date_local: `${s.date}T${dash.profile.schedule.weekdayRunTime || '07:00'}:00`,
+            category: 'WORKOUT',
+            type: 'Run',
+            name: s.name,
+            description: s.description,
+            external_id: s.externalId || s.id,
+          })),
+          guardrailWarnings: warnings,
+        };
+        result.toolTrace.push({
+          name: 'byok_tailor_microcycle',
+          args: { provider: cfg.coachProvider },
+          summary: `Tailored ${ceiledSessions.length} sessions with ${cfg.coachProvider} + current-ability pace ceiling`,
+        });
+      }
+    } catch {
+      // Keep deterministic microcycle if BYOK network call fails
+    }
+  }
 
   if (directive.persistToStore !== false) {
-    setSnapshotOrchestratedPlan(result.plan);
+    setSnapshotPendingSztabPlan({
+      ...result.plan,
+      proposalId: result.plan.directiveId || result.plan.id,
+      pushedAt: result.plan.syncedAt || new Date().toISOString(),
+    });
   }
 
   return result;
+}
+
+async function tailorSessionsWithByok(
+  sessions: OrchestratedRunningSession[],
+  directive: SztabRunningDirective,
+  dash: CoachDashboardResponse,
+  cfg: ReturnType<typeof loadRuntimeConfig>,
+): Promise<OrchestratedRunningSession[] | null> {
+  const thresholdSecKm = resolveThresholdSecKm(dash.profile);
+  const prompt = [
+    `You are BiegaTak's running coach. Tailor the ${sessions.length} running sessions for week ${directive.weekStart}.`,
+    `Current verified fitness ONLY: VDOT ${dash.profile.physiology.vdotEstimate}, threshold ${formatPaceMinSec(thresholdSecKm)}/km, LTHR ${dash.profile.physiology.lthr} bpm, easy HR cap ${dash.profile.physiology.easyHrCapPctLthr}% LTHR.`,
+    `NEVER prescribe aspirational goal pace as current training pace.`,
+    `Return ONLY a JSON array of objects matching the input length, each with { "id": string, "name": string, "rationale": string }.`,
+    `Input sessions: ${JSON.stringify(sessions.map((s) => ({ id: s.id, date: s.date, modality: s.modality, name: s.name, rationale: s.rationale })))}`,
+  ].join('\n');
+
+  let rawText = '';
+  const useDeepseek =
+    (cfg.coachProvider === 'deepseek' && cfg.deepseekApiKey) ||
+    (!cfg.geminiApiKey && Boolean(cfg.deepseekApiKey));
+
+  if (useDeepseek && cfg.deepseekApiKey) {
+    const res = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.deepseekApiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.deepseekModel || 'deepseek-chat',
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.3,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    rawText = data?.choices?.[0]?.message?.content || '';
+  } else if (cfg.geminiApiKey) {
+    const model = cfg.geminiModel || 'gemini-2.5-flash';
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.3 },
+        }),
+      },
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  }
+
+  const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) return null;
+  const parsed = JSON.parse(jsonMatch[0]);
+  if (!Array.isArray(parsed)) return null;
+  const byId = new Map<string, { name?: string; rationale?: string }>();
+  for (const item of parsed) {
+    if (item && typeof item.id === 'string') byId.set(item.id, item);
+  }
+  return sessions.map((s) => {
+    const patch = byId.get(s.id);
+    if (!patch) return s;
+    return {
+      ...s,
+      name: typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim() : s.name,
+      rationale: typeof patch.rationale === 'string' && patch.rationale.trim() ? patch.rationale.trim() : s.rationale,
+    };
+  });
 }

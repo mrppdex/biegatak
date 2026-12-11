@@ -357,6 +357,15 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
       ? (localPlanTs >= remotePlanTs ? localPlan : remotePlan)
       : (localPlan || remotePlan || null);
 
+  const localPending = isPlainObject(localCoach.pendingSztabPlan) ? localCoach.pendingSztabPlan : null;
+  const remotePending = isPlainObject(remoteCoach.pendingSztabPlan) ? remoteCoach.pendingSztabPlan : null;
+  const localPendingTs = localPending ? toMs(localPending.updatedAt || localPending.pushedAt || localPending.syncedAt) : 0;
+  const remotePendingTs = remotePending ? toMs(remotePending.updatedAt || remotePending.pushedAt || remotePending.syncedAt) : 0;
+  const pendingSztabPlan =
+    localPending && remotePending
+      ? (localPendingTs >= remotePendingTs ? localPending : remotePending)
+      : (localPending || remotePending || null);
+
   return {
     app: 'biegatak',
     updatedAt: Math.max(localTs, remoteTs, 1),
@@ -373,6 +382,7 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
       messagesByThread,
       actionsById,
       orchestratedPlan,
+      pendingSztabPlan,
       shoeOverrides: {
         activityOverrides: {
           ...(remoteCoach.shoeOverrides?.activityOverrides || {}),

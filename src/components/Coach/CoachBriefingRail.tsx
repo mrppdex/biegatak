@@ -1,14 +1,20 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   Activity,
   CloudRain,
   Footprints,
   HeartPulse,
   Plus,
+  Sliders,
+  Sparkles,
   Target,
   Trash2,
   Wind,
 } from 'lucide-react';
+import {
+  autoEstimateAbilitiesFromRuns,
+  updateSnapshotCoachProfile,
+} from '../../data/snapshotCoach';
 import {
   formatCovariateForUnits,
   formatDistance,
@@ -24,13 +30,31 @@ interface CoachBriefingRailProps {
   className?: string;
   units?: UnitSystem;
   dashboard: CoachDashboardResponse | null;
+  requestedTab?: RailTab | null;
+  onTabHandled?: () => void;
+  onProfileUpdated?: () => Promise<void> | void;
   onAskPrompt: (prompt: string) => void;
   onAddMemory: (category: string, fact: string) => Promise<void>;
   onDeleteMemory: (id: number) => Promise<void>;
   onAckPeerNote?: (noteId: string) => Promise<void>;
 }
 
-type RailTab = 'readiness' | 'weather' | 'aerobic' | 'shoes' | 'memory';
+export type RailTab = 'readiness' | 'weather' | 'aerobic' | 'abilities' | 'shoes' | 'memory';
+
+function parseDurationInput(raw: string): number | null {
+  const parts = raw.trim().split(':').map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return null;
+}
+
+function formatSecToMmSs(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
 
 function fmtPace(secKm: number | null | undefined, units: UnitSystem): string {
   return formatPaceFromSecKm(secKm, units);
@@ -48,6 +72,9 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
   className = '',
   units = 'metric',
   dashboard,
+  requestedTab,
+  onTabHandled,
+  onProfileUpdated,
   onAskPrompt,
   onAddMemory,
   onDeleteMemory,
@@ -57,6 +84,44 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
   const [memCat, setMemCat] = useState('finding');
   const [memFact, setMemFact] = useState('');
   const [savingMem, setSavingMem] = useState(false);
+
+  const [vdotInput, setVdotInput] = useState('');
+  const [thresholdPaceInput, setThresholdPaceInput] = useState('');
+  const [lthrInput, setLthrInput] = useState('');
+  const [easyHrCapInput, setEasyHrCapInput] = useState('');
+  const [weeklyKmCapInput, setWeeklyKmCapInput] = useState('');
+  const [maxLongRunKmInput, setMaxLongRunKmInput] = useState('');
+  const [benchDistInput, setBenchDistInput] = useState('');
+  const [benchTimeInput, setBenchTimeInput] = useState('');
+  const [benchDateInput, setBenchDateInput] = useState('');
+  const [goalDrafts, setGoalDrafts] = useState<CoachDashboardResponse['profile']['goals']>([]);
+  const [abilitiesNotice, setAbilitiesNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (requestedTab) {
+      setTab(requestedTab);
+      onTabHandled?.();
+    }
+  }, [requestedTab, onTabHandled]);
+
+  useEffect(() => {
+    if (!dashboard?.profile) return;
+    const p = dashboard.profile;
+    setVdotInput(String(p.physiology.vdotEstimate));
+    setThresholdPaceInput(
+      p.physiology.thresholdPaceMps > 0
+        ? formatSecToMmSs(1000 / p.physiology.thresholdPaceMps)
+        : '4:10',
+    );
+    setLthrInput(String(p.physiology.lthr));
+    setEasyHrCapInput(String(p.physiology.easyHrCapBpm));
+    setWeeklyKmCapInput(String(p.abilities?.weeklyKmCap ?? 60));
+    setMaxLongRunKmInput(String(p.abilities?.maxLongRunKm ?? 22));
+    setBenchDistInput(p.abilities?.recentRaceDistanceKm ? String(p.abilities.recentRaceDistanceKm) : '');
+    setBenchTimeInput(p.abilities?.recentRaceTimeSec ? fmtTime(p.abilities.recentRaceTimeSec) : '');
+    setBenchDateInput(p.abilities?.recentRaceDate ?? '');
+    setGoalDrafts(p.goals || []);
+  }, [dashboard?.profile]);
 
   if (!dashboard) {
     return (
@@ -121,6 +186,16 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
         >
           <Target size={13} />
           <span>VDOT &amp; Lab</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'abilities'}
+          className={`coach-rail-tab ${tab === 'abilities' ? 'active' : ''}`}
+          onClick={() => setTab('abilities')}
+        >
+          <Sliders size={13} />
+          <span>Abilities &amp; Goals</span>
         </button>
         <button
           type="button"
@@ -517,6 +592,281 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {tab === 'abilities' && (
+          <div className="coach-rail-stack">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div className="card-eyebrow">Verified Abilities &amp; Goals</div>
+              <button
+                type="button"
+                className="btn btn-ghost mono"
+                style={{ height: 26, padding: '0 0.55rem', fontSize: '0.68rem' }}
+                onClick={async () => {
+                  const res = autoEstimateAbilitiesFromRuns({ persist: true });
+                  setAbilitiesNotice(
+                    `Estimated VDOT ${res.estimated.vdotEstimate} (${formatSecToMmSs(res.estimated.thresholdPaceSecKm)}/km threshold, LTHR ${res.estimated.lthr} bpm) from ${res.estimated.benchmarkRunName} (${res.estimated.benchmarkDate}).`,
+                  );
+                  await onProfileUpdated?.();
+                }}
+              >
+                <Sparkles size={12} />
+                Auto-Estimate from Runs
+              </button>
+            </div>
+
+            {abilitiesNotice && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: '0.7rem',
+                  padding: '0.45rem 0.6rem',
+                  borderRadius: 8,
+                  background: 'rgba(45, 212, 160, 0.1)',
+                  border: '1px solid rgba(45, 212, 160, 0.3)',
+                  color: 'var(--accent-mint)',
+                }}
+              >
+                {abilitiesNotice}
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const parsedThrSec = parseDurationInput(thresholdPaceInput);
+                const parsedVdot = Number(vdotInput);
+                const parsedLthr = Number(lthrInput);
+                const parsedEasyHr = Number(easyHrCapInput);
+                const parsedCapKm = Number(weeklyKmCapInput);
+                const parsedLongKm = Number(maxLongRunKmInput);
+                const parsedBenchDist = Number(benchDistInput);
+                const parsedBenchSec = parseDurationInput(benchTimeInput);
+
+                updateSnapshotCoachProfile((prev) => ({
+                  ...prev,
+                  physiology: {
+                    ...prev.physiology,
+                    vdotEstimate: Number.isFinite(parsedVdot) && parsedVdot > 0 ? parsedVdot : prev.physiology.vdotEstimate,
+                    thresholdPaceMps:
+                      parsedThrSec && parsedThrSec > 0
+                        ? Number((1000 / parsedThrSec).toFixed(3))
+                        : prev.physiology.thresholdPaceMps,
+                    lthr: Number.isFinite(parsedLthr) && parsedLthr > 0 ? Math.round(parsedLthr) : prev.physiology.lthr,
+                    easyHrCapBpm:
+                      Number.isFinite(parsedEasyHr) && parsedEasyHr > 0
+                        ? Math.round(parsedEasyHr)
+                        : prev.physiology.easyHrCapBpm,
+                  },
+                  abilities: {
+                    ...(prev.abilities || {}),
+                    recentRaceDistanceKm:
+                      Number.isFinite(parsedBenchDist) && parsedBenchDist > 0 ? parsedBenchDist : undefined,
+                    recentRaceTimeSec: parsedBenchSec ?? undefined,
+                    recentRaceDate: benchDateInput.trim() || undefined,
+                    weeklyKmCap: Number.isFinite(parsedCapKm) && parsedCapKm > 0 ? Math.round(parsedCapKm) : undefined,
+                    maxLongRunKm: Number.isFinite(parsedLongKm) && parsedLongKm > 0 ? Math.round(parsedLongKm) : undefined,
+                    updatedAt: new Date().toISOString(),
+                  },
+                  goals: goalDrafts,
+                }));
+                setAbilitiesNotice('Saved current abilities & goals profile.');
+                await onProfileUpdated?.();
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}
+            >
+              <div className="coach-mini-grid">
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Current VDOT</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    className="coach-input-sm"
+                    value={vdotInput}
+                    onChange={(e) => setVdotInput(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Threshold Pace (mm:ss/km)</label>
+                  <input
+                    type="text"
+                    className="coach-input-sm"
+                    value={thresholdPaceInput}
+                    onChange={(e) => setThresholdPaceInput(e.target.value)}
+                    placeholder="4:05"
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>LTHR (bpm)</label>
+                  <input
+                    type="number"
+                    className="coach-input-sm"
+                    value={lthrInput}
+                    onChange={(e) => setLthrInput(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Easy HR Cap (bpm)</label>
+                  <input
+                    type="number"
+                    className="coach-input-sm"
+                    value={easyHrCapInput}
+                    onChange={(e) => setEasyHrCapInput(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Weekly km Cap</label>
+                  <input
+                    type="number"
+                    className="coach-input-sm"
+                    value={weeklyKmCapInput}
+                    onChange={(e) => setWeeklyKmCapInput(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Max Long Run (km)</label>
+                  <input
+                    type="number"
+                    className="coach-input-sm"
+                    value={maxLongRunKmInput}
+                    onChange={(e) => setMaxLongRunKmInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="coach-rail-section">
+                <div className="card-eyebrow" style={{ marginBottom: 4 }}>Benchmark Race / Effort</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1.2fr', gap: '0.35rem' }}>
+                  <input
+                    type="number"
+                    step="0.1"
+                    className="coach-input-sm"
+                    value={benchDistInput}
+                    onChange={(e) => setBenchDistInput(e.target.value)}
+                    placeholder="km (e.g. 10)"
+                    aria-label="Benchmark distance km"
+                  />
+                  <input
+                    type="text"
+                    className="coach-input-sm"
+                    value={benchTimeInput}
+                    onChange={(e) => setBenchTimeInput(e.target.value)}
+                    placeholder="mm:ss"
+                    aria-label="Benchmark time"
+                  />
+                  <input
+                    type="date"
+                    className="coach-input-sm"
+                    value={benchDateInput}
+                    onChange={(e) => setBenchDateInput(e.target.value)}
+                    aria-label="Benchmark date"
+                  />
+                </div>
+              </div>
+
+              <div className="coach-rail-section">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <div className="card-eyebrow">Dated Goals</div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost mono"
+                    style={{ height: 22, padding: '0 0.45rem', fontSize: '0.64rem' }}
+                    onClick={() =>
+                      setGoalDrafts((prev) => [
+                        ...prev,
+                        {
+                          distance: '10 km',
+                          distanceKm: 10,
+                          targetTimeSec: 2400,
+                          targetLabel: '40:00',
+                          targetPaceSecKm: 240,
+                          horizon: '2027 Spring',
+                          targetDate: '',
+                          priority: 'B',
+                        },
+                      ])
+                    }
+                  >
+                    + Goal
+                  </button>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  {goalDrafts.map((g, idx) => (
+                    <div
+                      key={`${g.distance}-${idx}`}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 0.8fr 1fr 0.55fr auto',
+                        gap: '0.3rem',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="coach-input-sm"
+                        value={g.distance}
+                        onChange={(e) =>
+                          setGoalDrafts((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, distance: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="10 km"
+                      />
+                      <input
+                        type="text"
+                        className="coach-input-sm"
+                        value={g.targetLabel}
+                        onChange={(e) =>
+                          setGoalDrafts((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, targetLabel: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="39:50"
+                      />
+                      <input
+                        type="date"
+                        className="coach-input-sm"
+                        value={g.targetDate || ''}
+                        onChange={(e) =>
+                          setGoalDrafts((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, targetDate: e.target.value } : item)),
+                          )
+                        }
+                      />
+                      <select
+                        className="coach-select-sm"
+                        value={g.priority || 'A'}
+                        onChange={(e) =>
+                          setGoalDrafts((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, priority: e.target.value as 'A' | 'B' | 'C' } : item,
+                            ),
+                          )
+                        }
+                      >
+                        <option value="A">A</option>
+                        <option value="B">B</option>
+                        <option value="C">C</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 24, padding: '0 4px' }}
+                        onClick={() => setGoalDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                        aria-label="Remove goal"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <button type="submit" className="btn btn-primary" style={{ alignSelf: 'flex-start' }}>
+                Save Abilities &amp; Goals
+              </button>
+            </form>
           </div>
         )}
 

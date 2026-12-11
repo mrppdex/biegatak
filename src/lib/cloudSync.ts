@@ -533,12 +533,51 @@ export const cloudSync = {
     }, delayMs);
   },
 
+  scheduleSync(delayMs = 1200): void {
+    cloudSync.schedulePush(delayMs);
+  },
+
   async pushSecrets(secrets: Record<string, string | null>): Promise<void> {
     if (!currentStatus.user) return;
     await apiJson('/api/sync/secrets', {
       method: 'PUT',
       body: JSON.stringify({ secrets }),
     });
+  },
+
+  async saveSecrets(
+    patch: Record<string, string | null | undefined>,
+  ): Promise<void> {
+    if (!currentStatus.user) return;
+    const keyMap: Record<string, string> = {
+      geminiApiKey: 'gemini_api_key',
+      deepseekApiKey: 'deepseek_api_key',
+      maptilerKey: 'maptiler_key',
+      backendToken: 'biegatak_backend_token',
+    };
+    const toPut: Record<string, string> = {};
+    const toDelete: string[] = [];
+    for (const [rawKey, rawVal] of Object.entries(patch)) {
+      if (rawVal === undefined) continue;
+      const mapped = keyMap[rawKey] || rawKey;
+      const trimmed = typeof rawVal === 'string' ? rawVal.trim() : '';
+      if (trimmed) {
+        toPut[mapped] = trimmed;
+      } else {
+        toDelete.push(mapped);
+      }
+    }
+    if (Object.keys(toPut).length > 0) {
+      await apiJson('/api/sync/secrets', {
+        method: 'PUT',
+        body: JSON.stringify({ secrets: toPut }),
+      });
+    }
+    for (const key of toDelete) {
+      await apiJson(`/api/sync/secrets?key=${encodeURIComponent(key)}`, {
+        method: 'DELETE',
+      });
+    }
   },
 
   async refreshCrossAppContext(): Promise<CrossAppContextSummary | null> {
@@ -570,7 +609,7 @@ export const cloudSync = {
 
   async createPeerNote(note: {
     fromApp: 'biegatak';
-    toApp: 'fieldwork' | 'cruxlab';
+    toApp: 'fieldwork' | 'cruxlab' | 'sztab';
     category: string;
     priority: string;
     message: string;

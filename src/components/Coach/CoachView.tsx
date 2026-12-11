@@ -18,6 +18,10 @@ import {
 import { api } from '../../lib/api';
 import { cloudSync } from '../../lib/cloudSync';
 import { loadRuntimeConfig } from '../../lib/runtimeConfig';
+import {
+  detectDurableMemoryCandidate,
+  mirrorMemoryToSharedMemories,
+} from '../../data/snapshotCoach';
 import type { UnitSystem } from '../../types/intervals';
 import type {
   CoachActionRecord,
@@ -28,7 +32,7 @@ import type {
   CoachToolTraceItem,
 } from '../../types/coach';
 import { CoachActionCard } from './CoachActionCard';
-import { CoachBriefingRail } from './CoachBriefingRail';
+import { CoachBriefingRail, type RailTab } from './CoachBriefingRail';
 import { CoachMarkdown } from './CoachMarkdown';
 import { SztabOrchestratedBanner } from '../SztabOrchestratedBanner';
 
@@ -78,6 +82,11 @@ export function CoachView({
   const [activeToolName, setActiveToolName] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [mobilePane, setMobilePane] = useState<'chat' | 'briefing'>('chat');
+  const [requestedRailTab, setRequestedRailTab] = useState<RailTab | null>(null);
+  const [pendingMemory, setPendingMemory] = useState<{ category: string; fact: string } | null>(null);
+  const [editingMemory, setEditingMemory] = useState(false);
+  const [memoryDraft, setMemoryDraft] = useState('');
+  const [savingMemoryCandidate, setSavingMemoryCandidate] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
@@ -175,6 +184,15 @@ export function CoachView({
       };
 
       const targetThreadId = opts.forceNewThread ? undefined : activeThreadId || undefined;
+      if (opts.message) {
+        const candidate = detectDurableMemoryCandidate(opts.message);
+        if (candidate) {
+          setPendingMemory(candidate);
+          setEditingMemory(false);
+          setMemoryDraft(candidate.fact);
+        }
+      }
+
       const optimisticText =
         opts.message ||
         (opts.routine === 'debrief' && opts.runId
@@ -471,6 +489,17 @@ export function CoachView({
                 · {dashboard.activeModel}
               </button>
             )}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => {
+                setRequestedRailTab('abilities');
+                setMobilePane('briefing');
+              }}
+              title="Edit current abilities, benchmark race, and dated goals"
+            >
+              Abilities &amp; Goals
+            </button>
             <button type="button" className="btn" onClick={handleNewThread}>
               <Plus size={14} />
               New Chat
@@ -478,7 +507,11 @@ export function CoachView({
           </div>
         </div>
 
-        <SztabOrchestratedBanner orchestratedPlan={dashboard?.orchestratedPlan} compact />
+        <SztabOrchestratedBanner
+          orchestratedPlan={dashboard?.orchestratedPlan}
+          pendingSztabPlan={dashboard?.pendingSztabPlan}
+          compact
+        />
 
         {/* One-Click Scientific Routine Bar */}
         <div className="coach-routine-bar">
@@ -611,6 +644,99 @@ export function CoachView({
           <div ref={feedEndRef} />
         </div>
 
+        {pendingMemory && (
+          <div
+            className="coach-memory-prompt"
+            role="status"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.45rem',
+              padding: '0.55rem 0.75rem',
+              margin: '0 0.75rem 0.45rem',
+              borderRadius: 10,
+              border: '1px solid rgba(56, 189, 248, 0.35)',
+              background: 'rgba(56, 189, 248, 0.08)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <span className="pill pill-cool" style={{ fontSize: '0.68rem' }}>
+                  Save to Memory?
+                </span>
+                <span className="pill pill-neutral mono" style={{ fontSize: '0.64rem' }}>
+                  {pendingMemory.category}
+                </span>
+                {!editingMemory && (
+                  <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                    “{pendingMemory.fact}”
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 24, padding: '0 0.55rem', fontSize: '0.7rem' }}
+                  disabled={savingMemoryCandidate}
+                  onClick={async () => {
+                    const factToSave = (editingMemory ? memoryDraft : pendingMemory.fact).trim();
+                    if (!factToSave) return;
+                    setSavingMemoryCandidate(true);
+                    try {
+                      const res = await api.addCoachMemory(pendingMemory.category, factToSave);
+                      if (res?.memory) {
+                        mirrorMemoryToSharedMemories(res.memory);
+                      }
+                      cloudSync.scheduleSync();
+                      setPendingMemory(null);
+                      setEditingMemory(false);
+                      await loadDashboardAndThreads();
+                    } finally {
+                      setSavingMemoryCandidate(false);
+                    }
+                  }}
+                >
+                  Memorize
+                </button>
+                {!editingMemory && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ height: 24, padding: '0 0.55rem', fontSize: '0.7rem' }}
+                    onClick={() => {
+                      setMemoryDraft(pendingMemory.fact);
+                      setEditingMemory(true);
+                    }}
+                  >
+                    Edit
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ height: 24, padding: '0 0.5rem', fontSize: '0.7rem' }}
+                  onClick={() => {
+                    setPendingMemory(null);
+                    setEditingMemory(false);
+                  }}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+            {editingMemory && (
+              <input
+                type="text"
+                className="coach-input-sm"
+                value={memoryDraft}
+                onChange={(e) => setMemoryDraft(e.target.value)}
+                aria-label="Edit memory fact"
+              />
+            )}
+          </div>
+        )}
+
         {/* Composer */}
         <form
           className="coach-composer"
@@ -663,6 +789,11 @@ export function CoachView({
         className={mobilePane !== 'briefing' ? 'coach-pane-hidden-mobile' : ''}
         units={units}
         dashboard={dashboard}
+        requestedTab={requestedRailTab}
+        onTabHandled={() => setRequestedRailTab(null)}
+        onProfileUpdated={async () => {
+          await loadDashboardAndThreads();
+        }}
         onAskPrompt={(prompt) => {
           setMobilePane('chat');
           sendTurn({ message: prompt });

@@ -8,6 +8,7 @@ import { loadViewConfig, saveViewConfig } from './lib/viewConfig';
 import type { OverviewResponse, ViewConfig } from './types/intervals';
 import type { AuthUser } from './types/auth';
 import { TopBar } from './components/TopBar';
+import { CrossAppCalendarDrawer } from './components/CrossAppCalendarDrawer';
 import { SettingsDialog } from './components/SettingsDialog';
 import { AuthDialog } from './components/AuthDialog';
 import { IntervalsOnboardingCard } from './components/IntervalsOnboardingCard';
@@ -72,6 +73,7 @@ export function App() {
   const [originPage, setOriginPage] = useState<'command' | 'patterns' | 'coach'>('command');
   const [activeRunName, setActiveRunName] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [configVersion, setConfigVersion] = useState(0);
@@ -382,6 +384,7 @@ export function App() {
         lastSyncAt={overview?.lastSyncAt ?? null}
         onSync={handleSync}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenCalendar={() => setCalendarOpen(true)}
         onOpenAuth={() => {
           setAuthInitialMode('cloud');
           setAuthOpen(true);
@@ -523,6 +526,11 @@ export function App() {
           loadingMoreRoutes={loadingMoreRoutes}
         />
       ) : null}
+
+      <CrossAppCalendarDrawer
+        open={calendarOpen}
+        onClose={() => setCalendarOpen(false)}
+      />
 
       <SettingsDialog
         open={settingsOpen}

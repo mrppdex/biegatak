@@ -272,13 +272,13 @@ export function SettingsDialog({
       });
 
       if (cloudSync.getStatus().user) {
-        const secretsToPush: Record<string, string | null> = {};
-        if (deepseekApiKey.trim()) secretsToPush.deepseek_api_key = deepseekApiKey.trim();
-        if (geminiApiKey.trim()) secretsToPush.gemini_api_key = geminiApiKey.trim();
-        if (maptilerKey.trim()) secretsToPush.maptiler_key = maptilerKey.trim();
-        if (backendToken.trim()) secretsToPush.biegatak_backend_token = backendToken.trim();
-        if (Object.keys(secretsToPush).length > 0) {
-          await cloudSync.pushSecrets(secretsToPush).catch(() => {});
+        const secretsToSave: Record<string, string | null> = {};
+        if (deepseekApiKey.trim()) secretsToSave.deepseekApiKey = deepseekApiKey.trim();
+        if (geminiApiKey.trim()) secretsToSave.geminiApiKey = geminiApiKey.trim();
+        if (maptilerKey.trim()) secretsToSave.maptilerKey = maptilerKey.trim();
+        if (backendToken.trim()) secretsToSave.backendToken = backendToken.trim();
+        if (Object.keys(secretsToSave).length > 0) {
+          await cloudSync.saveSecrets(secretsToSave).catch(() => {});
         }
         cloudSync.schedulePush(200);
       }
@@ -869,7 +869,29 @@ export function SettingsDialog({
               </div>
 
               <div className="form-field">
-                <label htmlFor="cfg-deepseek-key">DeepSeek API Key (localStorage only)</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                  <label htmlFor="cfg-deepseek-key">DeepSeek API Key (localStorage + Cloud Vault)</label>
+                  {hasDeepseekKey && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost mono"
+                      style={{ height: 22, padding: '0 0.45rem', fontSize: '0.66rem', color: 'var(--accent-crimson, #f87171)' }}
+                      onClick={async () => {
+                        saveRuntimeConfig({ deepseekApiKey: '' });
+                        setDeepseekApiKey('');
+                        setHasDeepseekKey(false);
+                        await api.saveConfig({ deepseekApiKey: '' }).catch(() => {});
+                        if (cloudSync.getStatus().user) {
+                          await cloudSync.saveSecrets({ deepseekApiKey: null }).catch(() => {});
+                        }
+                        setMessage({ kind: 'ok', text: 'Cleared DeepSeek API key from local storage and cloud vault.' });
+                        onConfigSaved();
+                      }}
+                    >
+                      Clear Key
+                    </button>
+                  )}
+                </div>
                 <input
                   id="cfg-deepseek-key"
                   type="password"
@@ -922,7 +944,29 @@ export function SettingsDialog({
               </div>
 
               <div className="form-field">
-                <label htmlFor="cfg-gemini-key">Google AI Studio Gemini API Key (localStorage only)</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                  <label htmlFor="cfg-gemini-key">Google AI Studio Gemini API Key (localStorage + Cloud Vault)</label>
+                  {hasGeminiKey && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost mono"
+                      style={{ height: 22, padding: '0 0.45rem', fontSize: '0.66rem', color: 'var(--accent-crimson, #f87171)' }}
+                      onClick={async () => {
+                        saveRuntimeConfig({ geminiApiKey: '' });
+                        setGeminiApiKey('');
+                        setHasGeminiKey(false);
+                        await api.saveConfig({ geminiApiKey: '' }).catch(() => {});
+                        if (cloudSync.getStatus().user) {
+                          await cloudSync.saveSecrets({ geminiApiKey: null }).catch(() => {});
+                        }
+                        setMessage({ kind: 'ok', text: 'Cleared Gemini API key from local storage and cloud vault.' });
+                        onConfigSaved();
+                      }}
+                    >
+                      Clear Key
+                    </button>
+                  )}
+                </div>
                 <input
                   id="cfg-gemini-key"
                   type="password"

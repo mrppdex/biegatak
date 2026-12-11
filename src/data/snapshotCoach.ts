@@ -11,10 +11,16 @@ import type {
   EfficiencyAndVdotReport,
   GeminiModelInfo,
   OrchestratedPlan,
+  PendingSztabPlan,
   ReadinessSnapshot,
+  SharedCalendarPayload,
+  SharedCalendarSession,
+  SharedMemoryItem,
   ShoeLedgerReport,
+  SztabAcceptanceLedgerEntry,
+  SztabSessionDecision,
 } from '../types/coach';
-import { loadRuntimeConfig } from '../lib/runtimeConfig';
+import { loadRuntimeConfig, setLocalConfigUpdatedAt } from '../lib/runtimeConfig';
 import { cloudSync, getCachedCrossAppContext } from '../lib/cloudSync';
 import { applyCrossAppToReadiness } from '../lib/crossAppCoach';
 import { getSnapshotState, SNAPSHOT_COACH_PROFILE } from './snapshotDataset';
@@ -30,6 +36,7 @@ interface LocalCoachStore {
   messagesByThread: Record<string, CoachMessage[]>;
   actionsById: Record<string, CoachActionRecord>;
   orchestratedPlan?: OrchestratedPlan | null;
+  pendingSztabPlan?: PendingSztabPlan | null;
   shoeOverrides?: {
     activityOverrides: Record<string, { shoeKey: string; reason: string }>;
     dateOverrides: Record<string, { shoeKey: string; reason: string }>;
@@ -591,6 +598,7 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
     todayForecast: patterns.todayForecast,
     crossApp,
     orchestratedPlan: store.orchestratedPlan ?? null,
+    pendingSztabPlan: store.pendingSztabPlan ?? null,
     latestRun: latestRunAct
       ? {
           id: latestRunAct.id,
@@ -613,7 +621,347 @@ export function setSnapshotOrchestratedPlan(plan: OrchestratedPlan | null): Orch
   const store = loadStore();
   store.orchestratedPlan = plan;
   saveStore(store);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
+  }
   return store.orchestratedPlan ?? null;
+}
+
+export function getSnapshotPendingSztabPlan(): PendingSztabPlan | null {
+  return loadStore().pendingSztabPlan ?? null;
+}
+
+export function setSnapshotPendingSztabPlan(plan: PendingSztabPlan | null): PendingSztabPlan | null {
+  const store = loadStore();
+  if (plan) {
+    const decisions: Record<string, SztabSessionDecision> = { ...(plan.decisions || {}) };
+    for (const s of plan.sessions) {
+      if (!decisions[s.id]) decisions[s.id] = 'pending';
+    }
+    store.pendingSztabPlan = { ...plan, decisions };
+  } else {
+    store.pendingSztabPlan = null;
+  }
+  setLocalConfigUpdatedAt(Date.now());
+  saveStore(store, false);
+  cloudSync.scheduleSync();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
+  }
+  return store.pendingSztabPlan ?? null;
+}
+
+const SZTAB_LEDGER_KEY = 'sztab_acceptance_ledger_v1';
+const SHARED_CALENDAR_KEY = 'paweldos.sharedCalendar.v1';
+
+export function decideSnapshotPendingSztabPlan(options: {
+  mode: 'accept_all' | 'accept_selected' | 'reject_all';
+  selectedIds?: string[];
+}): {
+  orchestratedPlan: OrchestratedPlan | null;
+  acceptedSessions: OrchestratedPlan['sessions'];
+  decisions: Record<string, SztabSessionDecision>;
+  proposalId: string | null;
+} {
+  const store = loadStore();
+  const pending = store.pendingSztabPlan;
+  if (!pending) {
+    return {
+      orchestratedPlan: store.orchestratedPlan ?? null,
+      acceptedSessions: [],
+      decisions: {},
+      proposalId: null,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const selectedSet = new Set(options.selectedIds || []);
+  const decisions: Record<string, SztabSessionDecision> = {};
+  const acceptedSessions: OrchestratedPlan['sessions'] = [];
+
+  for (const s of pending.sessions) {
+    const isAccepted =
+      options.mode === 'accept_all' ||
+      (options.mode === 'accept_selected' && selectedSet.has(s.id));
+    decisions[s.id] = isAccepted ? 'accepted' : 'rejected';
+    if (isAccepted) acceptedSessions.push(s);
+  }
+
+  // Merge accepted sessions by date into active orchestratedPlan (leaving unselected dates untouched)
+  let nextActive: OrchestratedPlan | null = store.orchestratedPlan ?? null;
+  if (acceptedSessions.length > 0) {
+    const acceptedDates = new Set(acceptedSessions.map((s) => s.date));
+    const preserved = (nextActive?.sessions || []).filter((s) => !acceptedDates.has(s.date));
+    const mergedSessions = [...preserved, ...acceptedSessions].sort((a, b) => a.date.localeCompare(b.date));
+    nextActive = {
+      ...(nextActive || {
+        id: pending.id,
+        orchestratedBy: 'sztab' as const,
+        directiveId: pending.directiveId,
+        priorityTier: pending.priorityTier,
+        weekStart: pending.weekStart,
+        weekEnd: pending.weekEnd,
+        syncedAt: pending.syncedAt,
+        updatedAt: nowIso,
+        rationale: pending.rationale,
+        mode: pending.mode,
+        sessions: [],
+      }),
+      directiveId: pending.directiveId ?? nextActive?.directiveId,
+      priorityTier: pending.priorityTier,
+      weekStart: pending.weekStart,
+      weekEnd: pending.weekEnd,
+      updatedAt: nowIso,
+      rationale: pending.rationale,
+      sessions: mergedSessions,
+    };
+    store.orchestratedPlan = nextActive;
+  }
+
+  // Clear pending inbox after decision
+  store.pendingSztabPlan = null;
+  setLocalConfigUpdatedAt(Date.now());
+  saveStore(store, false);
+
+  // Persist to sztab_acceptance_ledger_v1 and paweldos.sharedCalendar.v1
+  if (typeof window !== 'undefined') {
+    try {
+      const rawLedger = window.localStorage.getItem(SZTAB_LEDGER_KEY);
+      const ledger: Record<string, SztabAcceptanceLedgerEntry> = rawLedger ? JSON.parse(rawLedger) : {};
+      for (const s of pending.sessions) {
+        ledger[s.id] = {
+          sessionId: s.id,
+          proposalId: pending.proposalId,
+          sport: 'biegatak',
+          date: s.date,
+          status: decisions[s.id],
+          decidedAt: nowIso,
+        };
+      }
+      window.localStorage.setItem(SZTAB_LEDGER_KEY, JSON.stringify(ledger));
+    } catch {
+      // ignore storage errors
+    }
+
+    try {
+      const rawCal = window.localStorage.getItem(SHARED_CALENDAR_KEY);
+      const existingCal: SharedCalendarPayload = rawCal
+        ? JSON.parse(rawCal)
+        : { updatedAt: nowIso, weekStartIso: pending.weekStart, sessions: [] };
+      const byId = new Map<string, SharedCalendarSession>();
+      for (const item of existingCal.sessions || []) {
+        if (item && item.id) byId.set(item.id, item);
+      }
+      for (const s of pending.sessions) {
+        byId.set(s.id, {
+          id: s.id,
+          proposalId: pending.proposalId,
+          sport: 'biegatak',
+          date: s.date,
+          slot: s.slot,
+          durationMin: s.durationMin,
+          title: s.name,
+          focusLabel: s.modality,
+          intensity: s.intensity,
+          specSummary: `${s.distanceKm} km · ${s.durationMin}m`,
+          orchestratedBy: 'sztab',
+          acceptanceStatus: decisions[s.id],
+          status: decisions[s.id],
+          deepLink: `/biegatak/?coach=1&planDate=${encodeURIComponent(s.date)}`,
+        });
+      }
+      const nextCal: SharedCalendarPayload = {
+        updatedAt: nowIso,
+        weekStartIso: existingCal.weekStartIso || pending.weekStart,
+        proposalId: pending.proposalId,
+        sessions: Array.from(byId.values()).sort((a, b) => a.date.localeCompare(b.date)),
+      };
+      window.localStorage.setItem(SHARED_CALENDAR_KEY, JSON.stringify(nextCal));
+    } catch {
+      // ignore storage errors
+    }
+
+    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
+  }
+
+  cloudSync.scheduleSync();
+  void cloudSync.createPeerNote({
+    fromApp: 'biegatak',
+    toApp: 'sztab',
+    category: 'goal_alignment',
+    priority: 'medium',
+    message: `BiegaTak ${options.mode === 'reject_all' ? 'rejected' : `accepted ${acceptedSessions.length}/${pending.sessions.length}`} running sessions for ${pending.weekStart}.`,
+    context: {
+      kind: 'plan_acceptance',
+      proposalId: pending.proposalId,
+      decisions,
+    },
+  });
+
+  return {
+    orchestratedPlan: nextActive,
+    acceptedSessions,
+    decisions,
+    proposalId: pending.proposalId,
+  };
+}
+
+export function updateSnapshotCoachProfile(
+  patch: Partial<CoachProfile> | ((prev: CoachProfile) => CoachProfile),
+): { ok: boolean; profile: CoachProfile } {
+  const store = loadStore();
+  const nextProfile: CoachProfile =
+    typeof patch === 'function'
+      ? patch(store.profile)
+      : {
+          ...store.profile,
+          ...patch,
+          physiology: {
+            ...store.profile.physiology,
+            ...(patch.physiology || {}),
+          },
+          schedule: {
+            ...store.profile.schedule,
+            ...(patch.schedule || {}),
+          },
+          abilities: patch.abilities
+            ? { ...(store.profile.abilities || {}), ...patch.abilities }
+            : store.profile.abilities,
+          goals: patch.goals ?? store.profile.goals,
+        };
+
+  store.profile = nextProfile;
+  setLocalConfigUpdatedAt(Date.now());
+  saveStore(store, false);
+  cloudSync.scheduleSync();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
+  }
+  return { ok: true, profile: store.profile };
+}
+
+function estimateVdotFromEffort(distanceM: number, movingTimeSec: number): number {
+  const tMin = Math.max(1, movingTimeSec / 60);
+  const v = distanceM / tMin;
+  const pctMax =
+    0.8 +
+    0.1894393 * Math.exp(-0.012778 * tMin) +
+    0.2989558 * Math.exp(-0.1932605 * tMin);
+  const vo2 = -4.6 + 0.182258 * v + 0.000104 * v * v;
+  const raw = vo2 / Math.max(0.5, pctMax);
+  return Math.max(28, Math.min(75, Number(raw.toFixed(1))));
+}
+
+function thresholdMpsFromVdot(vdot: number): number {
+  const vo2T = vdot * 0.88;
+  const vMMin = (-0.182258 + Math.sqrt(0.182258 ** 2 + 4 * 0.000104 * (4.6 + vo2T))) / (2 * 0.000104);
+  return Number(Math.max(2.0, vMMin / 60).toFixed(3));
+}
+
+export function autoEstimateAbilitiesFromRuns(options?: {
+  persist?: boolean;
+}): {
+  profile: CoachProfile;
+  estimated: {
+    vdotEstimate: number;
+    thresholdPaceMps: number;
+    thresholdPaceSecKm: number;
+    lthr: number;
+    easyHrCapBpm: number;
+    weeklyKmCap: number;
+    maxLongRunKm: number;
+    maxLongRunMin: number;
+    benchmarkRunName: string;
+    benchmarkDate: string;
+  };
+} {
+  const state = getSnapshotState();
+  const runs = state.activities
+    .filter((a) => (a.type === 'Run' || a.type === 'TrailRun') && (a.distance ?? 0) >= 3000 && (a.moving_time ?? 0) >= 600)
+    .toSorted((a, b) => b.start_date_local.localeCompare(a.start_date_local));
+
+  const store = loadStore();
+  const baseProfile = store.profile;
+
+  let bestRun = runs[0] || null;
+  let bestVdot = baseProfile.physiology.vdotEstimate;
+  for (const r of runs.slice(0, 30)) {
+    const v = estimateVdotFromEffort(r.distance || 0, r.moving_time || 1);
+    if (!bestRun || v > bestVdot) {
+      bestVdot = v;
+      bestRun = r;
+    }
+  }
+
+  const vdotEstimate = Number(Math.max(30, Math.min(72, bestVdot)).toFixed(1));
+  const thresholdPaceMps = thresholdMpsFromVdot(vdotEstimate);
+  const thresholdPaceSecKm = Math.round(1000 / thresholdPaceMps);
+
+  const hrSamples = runs
+    .slice(0, 20)
+    .map((r) => r.average_heartrate)
+    .filter((h): h is number => typeof h === 'number' && h > 120)
+    .toSorted((a, b) => a - b);
+  const peakHr = hrSamples.length > 0 ? hrSamples[Math.floor(hrSamples.length * 0.9)] : baseProfile.physiology.lthr;
+  const lthr = Math.max(150, Math.min(198, Math.round(peakHr)));
+  const easyCapPct = baseProfile.physiology.easyHrCapPctLthr || 84;
+  const easyHrCapBpm = Math.round((lthr * easyCapPct) / 100);
+
+  // Recent 28-day weekly volume & longest run
+  const latestMs = runs[0] ? new Date(runs[0].start_date_local).getTime() : Date.now();
+  const recent28 = runs.filter((r) => latestMs - new Date(r.start_date_local).getTime() <= 28 * 86400_000);
+  const totalKm28 = recent28.reduce((s, r) => s + (r.distance || 0) / 1000, 0);
+  const avgWeeklyKm = totalKm28 / 4;
+  const weeklyKmCap = Math.max(20, Math.round(Math.max(avgWeeklyKm * 1.12, 35)));
+
+  const longestRun = runs.slice(0, 20).reduce(
+    (best, r) => ((r.distance || 0) > (best?.distance || 0) ? r : best),
+    runs[0] || null,
+  );
+  const maxLongRunKm = longestRun ? Math.max(10, Math.round((longestRun.distance || 0) / 1000)) : 20;
+  const maxLongRunMin = longestRun ? Math.max(50, Math.round((longestRun.moving_time || 0) / 60)) : 110;
+
+  const updatedAbilities = {
+    ...(baseProfile.abilities || {}),
+    recentRaceDistanceKm: bestRun ? Number(((bestRun.distance || 0) / 1000).toFixed(2)) : undefined,
+    recentRaceTimeSec: bestRun ? Math.round(bestRun.moving_time || 0) : undefined,
+    recentRaceDate: bestRun ? bestRun.start_date_local.slice(0, 10) : undefined,
+    weeklyKmCap,
+    maxLongRunKm,
+    maxLongRunMin,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const patch: Partial<CoachProfile> = {
+    physiology: {
+      ...baseProfile.physiology,
+      vdotEstimate,
+      thresholdPaceMps,
+      lthr,
+      easyHrCapBpm,
+    },
+    abilities: updatedAbilities,
+  };
+
+  const profile = options?.persist === false
+    ? { ...baseProfile, ...patch, physiology: { ...baseProfile.physiology, ...patch.physiology }, abilities: updatedAbilities }
+    : updateSnapshotCoachProfile(patch).profile;
+
+  return {
+    profile,
+    estimated: {
+      vdotEstimate,
+      thresholdPaceMps,
+      thresholdPaceSecKm,
+      lthr,
+      easyHrCapBpm,
+      weeklyKmCap,
+      maxLongRunKm,
+      maxLongRunMin,
+      benchmarkRunName: bestRun?.name || 'Recent runs',
+      benchmarkDate: bestRun?.start_date_local.slice(0, 10) || state.todayIso,
+    },
+  };
 }
 
 export function getSnapshotCoachThreads(): { threads: CoachThread[] } {
@@ -665,6 +1013,67 @@ export function getSnapshotCoachMessages(threadId: string): {
   return { messages, actions };
 }
 
+const SHARED_MEMORIES_KEY = 'paweldos.sharedMemories.v1';
+
+export function detectDurableMemoryCandidate(
+  message: string,
+): { category: string; fact: string } | null {
+  const trimmed = message.trim().replace(/\s+/g, ' ');
+  if (trimmed.length < 12) return null;
+  // Skip pure questions that don't state a durable personal fact
+  if (trimmed.endsWith('?') && !/\b(i have|i am|i'm|my |i can't|i cannot|i prefer|i only)\b/i.test(trimmed)) {
+    return null;
+  }
+
+  let category: string | null = null;
+  if (/\b(knee|achilles|hamstring|calf|shin|ankle|hip|it band|plantar|pain|sore|injur|niggle|tweaked|strain)\b/i.test(trimmed)) {
+    category = 'injury';
+  } else if (/\b(goal|target|race|marathon|half marathon|10k|5k|sub-\d+|pr|pb)\b/i.test(trimmed)) {
+    category = 'goal';
+  } else if (/\b(only run|can't run|cannot run|available|travel|vacation|work trip|treadmill|schedule|days a week)\b/i.test(trimmed)) {
+    category = 'constraint';
+  } else if (/\b(prefer|favorite|hate|love|vaporfly|pegasus|shoe|shoes|gel|gels|caffeine|morning|evening)\b/i.test(trimmed)) {
+    category = 'preference';
+  }
+  if (!category) return null;
+
+  const fact = trimmed.length > 180 ? `${trimmed.slice(0, 177)}…` : trimmed;
+  return { category, fact };
+}
+
+export function mirrorMemoryToSharedMemories(memory: {
+  id: number | string;
+  category: string;
+  fact: string;
+  createdAt?: string;
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
+    const list: SharedMemoryItem[] = raw ? JSON.parse(raw) : [];
+    const arr = Array.isArray(list) ? list : [];
+    const nowIso = new Date().toISOString();
+    const idStr = `biegatak-${memory.id}`;
+    const entry: SharedMemoryItem = {
+      id: idStr,
+      source: 'biegatak',
+      category: memory.category,
+      fact: memory.fact,
+      createdAt: memory.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    const filtered = arr.filter(
+      (item) =>
+        item &&
+        item.id !== idStr &&
+        !(item.source === 'biegatak' && item.fact.trim().toLowerCase() === memory.fact.trim().toLowerCase()),
+    );
+    window.localStorage.setItem(SHARED_MEMORIES_KEY, JSON.stringify([entry, ...filtered].slice(0, 200)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function addSnapshotCoachMemory(category: string, fact: string): {
   ok: boolean;
   memory: CoachMemoryItem;
@@ -678,7 +1087,10 @@ export function addSnapshotCoachMemory(category: string, fact: string): {
     createdAt: new Date().toISOString(),
   };
   store.memories.unshift(memory);
-  saveStore(store);
+  setLocalConfigUpdatedAt(Date.now());
+  saveStore(store, false);
+  mirrorMemoryToSharedMemories(memory);
+  cloudSync.scheduleSync();
   return { ok: true, memory };
 }
 
@@ -726,16 +1138,6 @@ export function rejectSnapshotCoachAction(id: string): {
   store.actionsById[id] = updated;
   saveStore(store);
   return { ok: true, action: updated };
-}
-
-export function updateSnapshotCoachProfile(patch: Partial<CoachProfile>): {
-  ok: boolean;
-  profile: CoachProfile;
-} {
-  const store = loadStore();
-  store.profile = { ...store.profile, ...patch };
-  saveStore(store);
-  return { ok: true, profile: store.profile };
 }
 
 export function setSnapshotShoeOverride(payload: {

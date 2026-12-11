@@ -1,10 +1,17 @@
 import { useEffect, useState } from 'react';
-import { CalendarClock, ExternalLink, Layers } from 'lucide-react';
-import { getSnapshotOrchestratedPlan } from '../data/snapshotCoach';
-import type { OrchestratedPlan } from '../types/coach';
+import { CalendarClock, Check, ExternalLink, Layers, Send, X } from 'lucide-react';
+import {
+  decideSnapshotPendingSztabPlan,
+  getSnapshotOrchestratedPlan,
+  getSnapshotPendingSztabPlan,
+  setSnapshotOrchestratedPlan,
+} from '../data/snapshotCoach';
+import { loadRuntimeConfig, normalizeBackendUrl } from '../lib/runtimeConfig';
+import type { OrchestratedPlan, PendingSztabPlan } from '../types/coach';
 
 interface SztabOrchestratedBannerProps {
   orchestratedPlan?: OrchestratedPlan | null;
+  pendingSztabPlan?: PendingSztabPlan | null;
   compact?: boolean;
 }
 
@@ -17,18 +24,24 @@ const TIER_LABEL: Record<OrchestratedPlan['priorityTier'], string> = {
 
 export function SztabOrchestratedBanner({
   orchestratedPlan,
+  pendingSztabPlan,
   compact = false,
 }: SztabOrchestratedBannerProps) {
   const [storedPlan, setStoredPlan] = useState<OrchestratedPlan | null>(() =>
     orchestratedPlan ?? getSnapshotOrchestratedPlan(),
   );
+  const [storedPending, setStoredPending] = useState<PendingSztabPlan | null>(() =>
+    pendingSztabPlan ?? getSnapshotPendingSztabPlan(),
+  );
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const [pushing, setPushing] = useState(false);
 
   useEffect(() => {
-    if (orchestratedPlan !== undefined) {
-      setStoredPlan(orchestratedPlan ?? getSnapshotOrchestratedPlan());
-      return;
-    }
-    const sync = () => setStoredPlan(getSnapshotOrchestratedPlan());
+    const sync = () => {
+      setStoredPlan(orchestratedPlan !== undefined ? (orchestratedPlan ?? getSnapshotOrchestratedPlan()) : getSnapshotOrchestratedPlan());
+      setStoredPending(pendingSztabPlan !== undefined ? (pendingSztabPlan ?? getSnapshotPendingSztabPlan()) : getSnapshotPendingSztabPlan());
+    };
     sync();
     window.addEventListener('storage', sync);
     window.addEventListener('biegatak:coach-store-updated', sync);
@@ -36,12 +49,22 @@ export function SztabOrchestratedBanner({
       window.removeEventListener('storage', sync);
       window.removeEventListener('biegatak:coach-store-updated', sync);
     };
-  }, [orchestratedPlan]);
+  }, [orchestratedPlan, pendingSztabPlan]);
 
+  const pending = pendingSztabPlan ?? storedPending;
   const plan = orchestratedPlan ?? storedPlan;
-  if (!plan || plan.orchestratedBy !== 'sztab') return null;
 
-  const tierLabel = TIER_LABEL[plan.priorityTier] || plan.priorityTier;
+  useEffect(() => {
+    if (!pending) return;
+    const init: Record<string, boolean> = {};
+    for (const s of pending.sessions) init[s.id] = true;
+    setSelectedIds(init);
+  }, [pending?.id, pending?.proposalId]);
+
+  if ((!plan || plan.orchestratedBy !== 'sztab') && (!pending || pending.orchestratedBy !== 'sztab')) {
+    return null;
+  }
+
   const now = new Date();
   const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const MODALITY_LABEL: Record<string, string> = {
@@ -53,7 +76,188 @@ export function SztabOrchestratedBanner({
     recovery: 'Recovery',
   };
 
+  const handlePendingDecision = (mode: 'accept_all' | 'accept_selected' | 'reject_all') => {
+    const chosen = Object.entries(selectedIds)
+      .filter(([, v]) => v)
+      .map(([k]) => k);
+    const res = decideSnapshotPendingSztabPlan({ mode, selectedIds: chosen });
+    setStoredPending(null);
+    setStoredPlan(res.orchestratedPlan);
+    setPushStatus(
+      mode === 'reject_all'
+        ? 'Pending SZTAB proposal rejected.'
+        : `Accepted ${res.acceptedSessions.length} session(s) into active plan.`,
+    );
+  };
+
+  const handlePushAcceptedToIntervals = async () => {
+    if (!plan || plan.sessions.length === 0) return;
+    setPushing(true);
+    setPushStatus(null);
+    const cfg = loadRuntimeConfig();
+    try {
+      if (cfg.mode === 'live') {
+        const baseUrl = normalizeBackendUrl(cfg.backendUrl || '');
+        const endpoint = baseUrl ? `${baseUrl}/api/coach/actions/upsert` : '/api/coach/actions/upsert';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(cfg.backendToken ? { Authorization: `Bearer ${cfg.backendToken}` } : {}),
+          },
+          body: JSON.stringify({
+            workouts: plan.sessions.map((s) => ({
+              start_date_local: `${s.date}T07:00:00`,
+              category: 'WORKOUT',
+              type: 'Run',
+              name: s.name,
+              description: s.description,
+              external_id: s.externalId || s.id,
+            })),
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      }
+      const nextPlan: OrchestratedPlan = {
+        ...plan,
+        updatedAt: new Date().toISOString(),
+        sessions: plan.sessions.map((s) => ({ ...s, committedToIntervals: true })),
+      };
+      setSnapshotOrchestratedPlan(nextPlan);
+      setStoredPlan(nextPlan);
+      setPushStatus(
+        cfg.mode === 'live'
+          ? `Pushed ${plan.sessions.length} accepted workout(s) to Intervals.icu.`
+          : `Staged ${plan.sessions.length} accepted workout(s) for Intervals.icu (connect Live Backend in Settings to upload).`,
+      );
+    } catch (err: any) {
+      setPushStatus(err?.message || 'Failed to push accepted workouts to Intervals.icu.');
+    } finally {
+      setPushing(false);
+    }
+  };
+
+  const tierLabel = plan ? (TIER_LABEL[plan.priorityTier] || plan.priorityTier) : '';
+  const pendingTierLabel = pending ? (TIER_LABEL[pending.priorityTier] || pending.priorityTier) : '';
+  const checkedCount = pending ? pending.sessions.filter((s) => selectedIds[s.id]).length : 0;
+
   return (
+    <>
+      {pending && pending.orchestratedBy === 'sztab' && (
+        <section
+          className="card sztab-pending-inbox"
+          aria-label="Pending SZTAB Plan Inbox"
+          style={{
+            borderColor: 'rgba(56, 189, 248, 0.45)',
+            background: 'linear-gradient(135deg, rgba(56, 189, 248, 0.08), rgba(15, 23, 42, 0.03))',
+            marginBottom: compact ? '0.65rem' : '1rem',
+          }}
+        >
+          <div
+            className="card-body"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.6rem',
+              padding: compact ? '0.65rem 0.85rem' : '0.85rem 1rem',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <span className="pill pill-cool">
+                  <Layers size={12} aria-hidden="true" />
+                  Pending SZTAB Plan
+                </span>
+                <span className="pill mono" style={{ fontSize: '0.7rem' }}>
+                  {pendingTierLabel}
+                </span>
+                <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                  {pending.weekStart} – {pending.weekEnd}
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ height: 26, padding: '0 0.6rem', fontSize: '0.72rem' }}
+                  onClick={() => handlePendingDecision('accept_all')}
+                >
+                  <Check size={12} />
+                  Accept All
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 26, padding: '0 0.6rem', fontSize: '0.72rem' }}
+                  disabled={checkedCount === 0}
+                  onClick={() => handlePendingDecision('accept_selected')}
+                >
+                  Accept Selected ({checkedCount})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ height: 26, padding: '0 0.6rem', fontSize: '0.72rem', color: 'var(--accent-crimson, #f87171)' }}
+                  onClick={() => handlePendingDecision('reject_all')}
+                >
+                  <X size={12} />
+                  Reject All
+                </button>
+              </div>
+            </div>
+
+            {pending.rationale && (
+              <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary, var(--text-muted))' }}>
+                {pending.rationale}
+              </p>
+            )}
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                gap: '0.5rem',
+              }}
+            >
+              {pending.sessions.map((s) => (
+                <label
+                  key={s.id}
+                  style={{
+                    border: '1px solid var(--border-subtle, rgba(148, 163, 184, 0.22))',
+                    borderRadius: 8,
+                    padding: '0.5rem 0.6rem',
+                    background: selectedIds[s.id] ? 'rgba(56, 189, 248, 0.08)' : 'rgba(15, 23, 42, 0.04)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '0.5rem',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedIds[s.id])}
+                    onChange={(e) =>
+                      setSelectedIds((prev) => ({ ...prev, [s.id]: e.target.checked }))
+                    }
+                    style={{ marginTop: 3 }}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                      {s.date}
+                    </span>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</span>
+                    <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-secondary)' }}>
+                      {MODALITY_LABEL[s.modality] ?? s.modality} · {s.distanceKm} km · {s.durationMin}m
+                    </span>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {plan && plan.orchestratedBy === 'sztab' && (
     <section
       className="card sztab-orchestrated-banner"
       aria-label="Orchestrated by SZTAB planned workouts"
@@ -96,23 +300,43 @@ export function SztabOrchestratedBanner({
             </span>
           </div>
 
-          <a
-            href="/sztab/"
-            className="btn btn-ghost"
-            style={{
-              height: 28,
-              padding: '0 0.65rem',
-              fontSize: '0.74rem',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.35rem',
-              textDecoration: 'none',
-            }}
-          >
-            <span>Open SZTAB</span>
-            <ExternalLink size={12} aria-hidden="true" />
-          </a>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+            {plan.sessions.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ height: 28, padding: '0 0.65rem', fontSize: '0.72rem' }}
+                onClick={handlePushAcceptedToIntervals}
+                disabled={pushing}
+              >
+                <Send size={12} aria-hidden="true" />
+                <span>{pushing ? 'Pushing…' : 'Push Accepted Workouts to Intervals.icu'}</span>
+              </button>
+            )}
+            <a
+              href="/sztab/"
+              className="btn btn-ghost"
+              style={{
+                height: 28,
+                padding: '0 0.65rem',
+                fontSize: '0.74rem',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                textDecoration: 'none',
+              }}
+            >
+              <span>Open SZTAB</span>
+              <ExternalLink size={12} aria-hidden="true" />
+            </a>
+          </div>
         </div>
+
+        {pushStatus && (
+          <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--accent-mint)' }}>
+            {pushStatus}
+          </div>
+        )}
 
         {plan.rationale && (
           <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary, var(--text-muted))' }}>
@@ -204,5 +428,7 @@ export function SztabOrchestratedBanner({
         )}
       </div>
     </section>
+      )}
+    </>
   );
 }
