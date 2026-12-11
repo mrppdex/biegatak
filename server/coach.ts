@@ -2177,7 +2177,9 @@ export async function orchestrateRunningMicrocycle(params: {
     directive.priorityTier === 'primary_peak' ? 5 : directive.priorityTier === 'secondary_build' ? 4 : 3;
   const maxByHours =
     directive.maxHours && directive.maxHours > 0 ? Math.max(1, Math.floor((directive.maxHours * 60) / 45)) : 7;
-  const targetSessions = Math.min(daysPool.length, directive.maxSessions ?? defaultCount, maxByHours);
+  const profileRunsCap =
+    profile.schedule?.runsPerWeek && profile.schedule.runsPerWeek > 0 ? profile.schedule.runsPerWeek : 7;
+  const targetSessions = Math.min(daysPool.length, directive.maxSessions ?? defaultCount, profileRunsCap, maxByHours);
 
   const chosenDays: string[] = [];
   if (targetSessions >= daysPool.length) {
@@ -2299,6 +2301,49 @@ export async function orchestrateRunningMicrocycle(params: {
       rationale,
       externalId: `sztab-bt-${date}-${i + 1}`,
     });
+  }
+
+  const maxLongRunKm = (profile as any).abilities?.maxLongRunKm;
+  if (typeof maxLongRunKm === 'number' && maxLongRunKm > 0) {
+    for (const s of sessions) {
+      if (s.distanceKm > maxLongRunKm) {
+        const scale = Math.max(0.2, maxLongRunKm / s.distanceKm);
+        s.distanceKm = Math.min(maxLongRunKm, Number((s.distanceKm * scale).toFixed(1)));
+        s.durationMin = Math.max(20, Math.round(s.durationMin * scale));
+        s.steps = (s.steps || []).map((st: any) => ({
+          ...st,
+          durationMin: st.durationMin ? Math.max(5, Math.round(st.durationMin * scale)) : undefined,
+        }));
+        s.description = s.steps.map((st: any) => `- ${st.label} ${st.durationMin}m ${st.targetValue}`.trim()).join('\n');
+        const msg = `Long run capped to <= ${maxLongRunKm} km.`;
+        s.warnings = Array.from(new Set([...(s.warnings || []), msg]));
+        guardrailWarnings.push(msg);
+      }
+    }
+  }
+
+  const weeklyKmCap = (profile as any).abilities?.weeklyKmCap;
+  if (typeof weeklyKmCap === 'number' && weeklyKmCap > 0) {
+    const totalKm = sessions.reduce((sum, s) => sum + s.distanceKm, 0);
+    if (totalKm > weeklyKmCap) {
+      const scale = Math.max(0.2, weeklyKmCap / totalKm);
+      for (const s of sessions) {
+        s.distanceKm = Math.max(1, Number((s.distanceKm * scale).toFixed(1)));
+        s.durationMin = Math.max(20, Math.round(s.durationMin * scale));
+        s.steps = (s.steps || []).map((st: any) => ({
+          ...st,
+          durationMin: st.durationMin ? Math.max(5, Math.round(st.durationMin * scale)) : undefined,
+        }));
+        s.description = s.steps.map((st: any) => `- ${st.label} ${st.durationMin}m ${st.targetValue}`.trim()).join('\n');
+      }
+      const postTotal = Number(sessions.reduce((sum, s) => sum + s.distanceKm, 0).toFixed(1));
+      if (postTotal > weeklyKmCap && sessions.length > 0) {
+        const diff = Number((postTotal - weeklyKmCap).toFixed(1));
+        const idx = sessions.reduce((best, s, i, arr) => (s.distanceKm > arr[best].distanceKm ? i : best), 0);
+        sessions[idx].distanceKm = Number(Math.max(1, sessions[idx].distanceKm - diff).toFixed(1));
+      }
+      guardrailWarnings.push(`Weekly volume capped <= ${weeklyKmCap} km.`);
+    }
   }
 
   let coachSummary = `Live BiegaTak ${directive.priorityTier} microcycle: ${sessions.length} runs grounded in VDOT ${efficiency.vdot.current} & ${readiness.verdict} readiness.`;

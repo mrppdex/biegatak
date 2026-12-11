@@ -1291,9 +1291,16 @@ function buildSnapshotSystemPrompt(dash: CoachDashboardResponse): string {
     ? crossNotes.map((n) => `- [${n.priority.toUpperCase()} ${n.category}] (${n.id}): ${n.message}`).join('\n')
     : 'No active peer notes from Fieldwork.';
 
+  const restDaysLine = dash.profile.schedule.restDays?.length
+    ? dash.profile.schedule.restDays.join(', ')
+    : 'none';
+  const weeklyKmCapVal = dash.profile.abilities?.weeklyKmCap ?? 'unset';
+  const maxLongRunKmVal = dash.profile.abilities?.maxLongRunKm ?? 'unset';
+
   return [
     'You are Biegatak Scientific Running Coach operating in browser Public Snapshot mode with cross-app Fieldwork coordination.',
     `Athlete: ${dash.profile.athleteName} (${dash.profile.location.name}, VDOT ${dash.efficiency.vdot.current}, LTHR ${dash.profile.physiology.lthr} bpm, Easy HR cap ≤${dash.profile.physiology.easyHrCapBpm} bpm).`,
+    `Weekly Schedule & Caps: max ${dash.profile.schedule.runsPerWeek} runs/week (rest days: ${restDaysLine}), Weekly km Cap <= ${weeklyKmCapVal} km, Max Long Run <= ${maxLongRunKmVal} km. NEVER exceed runsPerWeek or weeklyKmCap when proposing or adjusting plans.`,
     `Readiness (${dash.readiness.asOfDate}): ${dash.readiness.verdict} — HRV ${dash.readiness.hrv.todayMs}ms (60d mean ${dash.readiness.hrv.mean60Ms}ms), RHR ${dash.readiness.rhr.todayBpm}bpm, Sleep ${dash.readiness.sleep.lastNightH}h, ACWR ${dash.readiness.load.ewmaAcwrRun}, CTL ${dash.readiness.load.ctl}, ATL ${dash.readiness.load.atl}.`,
     forecastLine,
     `28d Polarization: Easy ${dash.efficiency.zoneDistribution28d.easyPct}% / Grey ${dash.efficiency.zoneDistribution28d.greyPct}% / Hard ${dash.efficiency.zoneDistribution28d.hardPct}%.`,

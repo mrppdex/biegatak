@@ -256,6 +256,77 @@ function formatStepsToIntervalsDescription(steps: OrchestratedWorkoutStep[]): st
     .join('\n');
 }
 
+function scaleRunningSession(
+  session: OrchestratedRunningSession,
+  scale: number,
+  maxDistanceKm?: number,
+): OrchestratedRunningSession {
+  const clampedScale = Math.max(0.2, Math.min(1, scale));
+  const scaledDist = Number((session.distanceKm * clampedScale).toFixed(1));
+  const nextDistanceKm =
+    maxDistanceKm !== undefined ? Math.min(maxDistanceKm, Math.max(1, scaledDist)) : Math.max(1, scaledDist);
+  const nextDurationMin = Math.max(20, Math.round(session.durationMin * clampedScale));
+  const nextSteps = (session.steps || []).map((st) => ({
+    ...st,
+    durationMin: st.durationMin ? Math.max(5, Math.round(st.durationMin * clampedScale)) : undefined,
+    distanceKm: st.distanceKm ? Number(Math.max(0.2, st.distanceKm * clampedScale).toFixed(1)) : undefined,
+  }));
+  return {
+    ...session,
+    durationMin: nextDurationMin,
+    distanceKm: nextDistanceKm,
+    steps: nextSteps,
+    description: nextSteps.length > 0 ? formatStepsToIntervalsDescription(nextSteps) : session.description,
+  };
+}
+
+export function enforceWeeklyKmAndLongRunCap(
+  sessions: OrchestratedRunningSession[],
+  profile: CoachProfile,
+): { sessions: OrchestratedRunningSession[]; warnings: string[] } {
+  const warnings: string[] = [];
+  const maxLongRunKm = profile.abilities?.maxLongRunKm;
+  const weeklyKmCap = profile.abilities?.weeklyKmCap;
+
+  let next: OrchestratedRunningSession[] = sessions.map((s) => ({
+    ...s,
+    warnings: [...(s.warnings || [])],
+  }));
+
+  if (typeof maxLongRunKm === 'number' && maxLongRunKm > 0) {
+    next = next.map((s) => {
+      if (s.distanceKm <= maxLongRunKm) return s;
+      const scaled = scaleRunningSession(s, maxLongRunKm / s.distanceKm, maxLongRunKm);
+      const msg = `Long run capped to <= ${maxLongRunKm} km (was ${s.distanceKm} km).`;
+      warnings.push(msg);
+      return { ...scaled, warnings: Array.from(new Set([...(scaled.warnings || []), msg])) };
+    });
+  }
+
+  if (typeof weeklyKmCap === 'number' && weeklyKmCap > 0) {
+    const totalKm = next.reduce((sum, s) => sum + s.distanceKm, 0);
+    if (totalKm > weeklyKmCap) {
+      const scale = weeklyKmCap / totalKm;
+      next = next.map((s) => scaleRunningSession(s, scale));
+      // Rounding guard: ensure sum(distanceKm) <= weeklyKmCap
+      let postTotal = Number(next.reduce((sum, s) => sum + s.distanceKm, 0).toFixed(1));
+      if (postTotal > weeklyKmCap && next.length > 0) {
+        const diff = Number((postTotal - weeklyKmCap).toFixed(1));
+        const idx = next.reduce((bestIdx, s, i, arr) => (s.distanceKm > arr[bestIdx].distanceKm ? i : bestIdx), 0);
+        next[idx] = {
+          ...next[idx],
+          distanceKm: Number(Math.max(1, next[idx].distanceKm - diff).toFixed(1)),
+        };
+        postTotal = Number(next.reduce((sum, s) => sum + s.distanceKm, 0).toFixed(1));
+      }
+      const msg = `Weekly volume capped at ${postTotal} km (<= ${weeklyKmCap} km cap, was ${totalKm.toFixed(1)} km).`;
+      warnings.push(msg);
+    }
+  }
+
+  return { sessions: next, warnings };
+}
+
 export function buildDeterministicRunningMicrocycle(
   directive: SztabRunningDirective,
   dash: CoachDashboardResponse,
@@ -308,7 +379,7 @@ export function buildDeterministicRunningMicrocycle(
   const thresholdPaceTarget = `${formatPaceMinSec(thresholdSecKm - 4)}-${formatPaceMinSec(thresholdSecKm + 4)}/km`;
   const vo2PaceTarget = `${formatPaceMinSec(vo2PaceSecKm - 4)}-${formatPaceMinSec(vo2PaceSecKm + 4)}/km`;
 
-  const candidateDays = buildWeekDates(weekStart, directive.availableDays);
+  const rawCandidateDays = buildWeekDates(weekStart, directive.availableDays);
   const heavyLegSet = new Set(directive.heavyLegDates || []);
   const isAmberOrRed = readiness.verdict !== 'GREEN';
 
@@ -322,11 +393,30 @@ export function buildDeterministicRunningMicrocycle(
     directive.maxHours && directive.maxHours > 0
       ? Math.max(1, Math.floor((directive.maxHours * 60) / 45))
       : 7;
+  const profileRunsCap =
+    profile.schedule?.runsPerWeek && profile.schedule.runsPerWeek > 0
+      ? profile.schedule.runsPerWeek
+      : 7;
   const targetSessions = Math.min(
-    candidateDays.length,
+    rawCandidateDays.length,
     directive.maxSessions ?? defaultCount,
+    profileRunsCap,
     maxByHours,
   );
+
+  const restSet = new Set((profile.schedule?.restDays || []).map((r) => r.trim().toLowerCase()));
+  let candidateDays = rawCandidateDays;
+  if (restSet.size > 0 && rawCandidateDays.length > targetSessions) {
+    const nonRest = rawCandidateDays.filter((iso) => {
+      const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: 'UTC' })
+        .format(new Date(`${iso}T12:00:00Z`))
+        .toLowerCase();
+      return !restSet.has(iso.toLowerCase()) && !restSet.has(weekday) && !restSet.has(weekday.slice(0, 3));
+    });
+    if (nonRest.length >= targetSessions) {
+      candidateDays = nonRest;
+    }
+  }
 
   // Pick evenly spaced days, preferring non-heavy-leg days for quality
   const chosenDays: string[] = [];
@@ -451,13 +541,17 @@ export function buildDeterministicRunningMicrocycle(
     sessions.push(ceiled);
   }
 
+  const capped = enforceWeeklyKmAndLongRunCap(sessions, profile);
+  const finalSessions = capped.sessions;
+  guardrailWarnings.push(...capped.warnings);
+
   toolTrace.push({
     name: 'validate_intervals_workouts',
-    args: { count: sessions.length, easyHrCapPctLthr: profile.physiology.easyHrCapPctLthr },
-    summary: `Validated ${sessions.length} running sessions (${guardrailWarnings.length} guardrail warnings)`,
+    args: { count: finalSessions.length, easyHrCapPctLthr: profile.physiology.easyHrCapPctLthr },
+    summary: `Validated ${finalSessions.length} running sessions (${guardrailWarnings.length} guardrail warnings)`,
   });
 
-  const intervalsWorkouts: IntervalsWorkoutPayload[] = sessions.map((s) => ({
+  const intervalsWorkouts: IntervalsWorkoutPayload[] = finalSessions.map((s) => ({
     start_date_local: `${s.date}T${profile.schedule.weekdayRunTime || '07:00'}:00`,
     category: 'WORKOUT',
     type: 'Run',
@@ -476,15 +570,15 @@ export function buildDeterministicRunningMicrocycle(
     weekEnd,
     syncedAt: nowIso,
     updatedAt: nowIso,
-    rationale: `BiegaTak ${directive.priorityTier} microcycle: ${sessions.length} runs grounded in VDOT ${dash.efficiency.vdot.current} & ${readiness.verdict} readiness.`,
+    rationale: `BiegaTak ${directive.priorityTier} microcycle: ${finalSessions.length} runs grounded in VDOT ${dash.efficiency.vdot.current} & ${readiness.verdict} readiness.`,
     mode,
-    sessions,
+    sessions: finalSessions,
     toolTrace,
   };
 
   return {
     plan,
-    sessions,
+    sessions: finalSessions,
     intervalsWorkouts,
     toolTrace,
     guardrailWarnings,

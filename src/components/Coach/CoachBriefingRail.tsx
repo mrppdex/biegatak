@@ -91,6 +91,7 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
   const [easyHrCapInput, setEasyHrCapInput] = useState('');
   const [weeklyKmCapInput, setWeeklyKmCapInput] = useState('');
   const [maxLongRunKmInput, setMaxLongRunKmInput] = useState('');
+  const [runsPerWeekInput, setRunsPerWeekInput] = useState('');
   const [benchDistInput, setBenchDistInput] = useState('');
   const [benchTimeInput, setBenchTimeInput] = useState('');
   const [benchDateInput, setBenchDateInput] = useState('');
@@ -117,6 +118,7 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
     setEasyHrCapInput(String(p.physiology.easyHrCapBpm));
     setWeeklyKmCapInput(String(p.abilities?.weeklyKmCap ?? 60));
     setMaxLongRunKmInput(String(p.abilities?.maxLongRunKm ?? 22));
+    setRunsPerWeekInput(String(p.schedule?.runsPerWeek ?? 5));
     setBenchDistInput(p.abilities?.recentRaceDistanceKm ? String(p.abilities.recentRaceDistanceKm) : '');
     setBenchTimeInput(p.abilities?.recentRaceTimeSec ? fmtTime(p.abilities.recentRaceTimeSec) : '');
     setBenchDateInput(p.abilities?.recentRaceDate ?? '');
@@ -641,11 +643,19 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 const parsedEasyHr = Number(easyHrCapInput);
                 const parsedCapKm = Number(weeklyKmCapInput);
                 const parsedLongKm = Number(maxLongRunKmInput);
+                const parsedRunsPerWeek = Number(runsPerWeekInput);
                 const parsedBenchDist = Number(benchDistInput);
                 const parsedBenchSec = parseDurationInput(benchTimeInput);
 
                 updateSnapshotCoachProfile((prev) => ({
                   ...prev,
+                  schedule: {
+                    ...prev.schedule,
+                    runsPerWeek:
+                      Number.isFinite(parsedRunsPerWeek) && parsedRunsPerWeek >= 1 && parsedRunsPerWeek <= 7
+                        ? Math.round(parsedRunsPerWeek)
+                        : prev.schedule.runsPerWeek,
+                  },
                   physiology: {
                     ...prev.physiology,
                     vdotEstimate: Number.isFinite(parsedVdot) && parsedVdot > 0 ? parsedVdot : prev.physiology.vdotEstimate,
@@ -731,6 +741,17 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                     className="coach-input-sm"
                     value={maxLongRunKmInput}
                     onChange={(e) => setMaxLongRunKmInput(e.target.value)}
+                  />
+                </div>
+                <div className="form-field">
+                  <label className="mono" style={{ fontSize: '0.66rem' }}>Runs / Week</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={7}
+                    className="coach-input-sm"
+                    value={runsPerWeekInput}
+                    onChange={(e) => setRunsPerWeekInput(e.target.value)}
                   />
                 </div>
               </div>

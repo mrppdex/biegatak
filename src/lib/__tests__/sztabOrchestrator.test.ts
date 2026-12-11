@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  enforceWeeklyKmAndLongRunCap,
   proposeRunningMicrocycle,
   validateRunningWorkoutSteps,
 } from '../sztabOrchestrator.ts';
@@ -243,5 +244,59 @@ describe('BiegaTak Sztab orchestrator & coachStore.orchestratedPlan sync', () =>
       (heavyEccentricEvent.metadata as FieldworkLoadEventMetadata).concurrentRunCautionHours,
       48,
     );
+  });
+
+  it('strictly enforces runsPerWeek, weeklyKmCap, and maxLongRunKm in orchestrator', async () => {
+    const baseDash = getSnapshotCoachDashboard();
+    const cappedProfile = {
+      ...baseDash.profile,
+      schedule: {
+        ...baseDash.profile.schedule,
+        runsPerWeek: 5,
+        restDays: ['Monday', 'Friday'],
+      },
+      abilities: {
+        ...(baseDash.profile.abilities || {}),
+        weeklyKmCap: 65,
+        maxLongRunKm: 20,
+      },
+    };
+
+    const res = await proposeRunningMicrocycle(
+      {
+        directiveId: 'dir-caps-1',
+        weekStart: '2026-12-07',
+        priorityTier: 'primary_peak',
+        maxSessions: 7,
+        mode: 'snapshot',
+        persistToStore: false,
+      },
+      {
+        dashboard: {
+          ...baseDash,
+          profile: cappedProfile,
+        },
+        profile: cappedProfile,
+      },
+    );
+
+    assert.ok(res.sessions.length <= 5, `Expected <= 5 runs, got ${res.sessions.length}`);
+    const totalKm = res.sessions.reduce((s, x) => s + x.distanceKm, 0);
+    assert.ok(totalKm <= 65, `Expected weekly total <= 65 km, got ${totalKm}`);
+    for (const s of res.sessions) {
+      assert.ok(s.distanceKm <= 20, `Expected session <= 20 km, got ${s.distanceKm}`);
+    }
+
+    // Direct test on enforceWeeklyKmAndLongRunCap with oversized sessions
+    const oversized = [
+      { ...res.sessions[0], id: 'ov-1', distanceKm: 28, durationMin: 150 },
+      { ...res.sessions[1], id: 'ov-2', distanceKm: 22, durationMin: 110 },
+      { ...res.sessions[2], id: 'ov-3', distanceKm: 25, durationMin: 130 },
+    ];
+    const capped = enforceWeeklyKmAndLongRunCap(oversized, cappedProfile);
+    assert.ok(capped.sessions.every((s) => s.distanceKm <= 20));
+    const cappedTotal = Number(capped.sessions.reduce((s, x) => s + x.distanceKm, 0).toFixed(1));
+    assert.ok(cappedTotal <= 65, `Expected cappedTotal <= 65, got ${cappedTotal}`);
+    assert.ok(capped.warnings.length >= 2);
   });
 });
