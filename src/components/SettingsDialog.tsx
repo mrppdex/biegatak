@@ -675,6 +675,8 @@ export function SettingsDialog({
                 onChange={(e) => setBackendToken(e.target.value)}
                 placeholder="Matches BIEGATAK_API_TOKEN on your server (optional locally)"
                 autoComplete="off"
+                data-1p-ignore="true"
+                data-lpignore="true"
               />
             </div>
 
@@ -733,6 +735,8 @@ export function SettingsDialog({
                 id="cfg-apikey"
                 type="password"
                 autoComplete="off"
+                data-1p-ignore="true"
+                data-lpignore="true"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder={hasApiKey ? '•••••••••••••••••••••• (configured on backend)' : 'Paste Intervals.icu API key'}
@@ -896,6 +900,8 @@ export function SettingsDialog({
                   id="cfg-deepseek-key"
                   type="password"
                   autoComplete="off"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
                   value={deepseekApiKey}
                   onChange={(e) => setDeepseekApiKey(e.target.value)}
                   placeholder={
@@ -971,6 +977,8 @@ export function SettingsDialog({
                   id="cfg-gemini-key"
                   type="password"
                   autoComplete="off"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
                   value={geminiApiKey}
                   onChange={(e) => setGeminiApiKey(e.target.value)}
                   placeholder={

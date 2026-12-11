@@ -289,7 +289,40 @@ async function flushCrossAppQueue(): Promise<void> {
   }
 }
 
+export async function storePasswordCredential(input: {
+  id: string;
+  password: string;
+  name?: string;
+}): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  try {
+    const sdkFn =
+      (globalThis as any)?.__paweldosAuthSyncSdk?.storeBrowserPasswordCredential ||
+      (globalThis as any)?.storeBrowserPasswordCredential;
+    if (typeof sdkFn === 'function') {
+      return Boolean(await sdkFn(input));
+    }
+    const id = String(input?.id || '').trim();
+    const password = String(input?.password || '');
+    if (!id || !password) return false;
+    const PasswordCtor = (window as any).PasswordCredential;
+    if (typeof PasswordCtor !== 'function' || typeof navigator.credentials?.store !== 'function') {
+      return false;
+    }
+    const cred = new PasswordCtor({
+      id,
+      password,
+      ...(input.name ? { name: String(input.name) } : {}),
+    });
+    await navigator.credentials.store(cred);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export const cloudSync = {
+  storePasswordCredential,
   subscribe(fn: Listener): () => void {
     listeners.add(fn);
     fn(currentStatus);

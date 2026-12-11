@@ -108,6 +108,8 @@ export function IntervalsOnboardingCard({
               placeholder="Paste your Intervals.icu API key"
               required
               autoComplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
             />
           </div>
 

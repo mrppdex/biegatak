@@ -202,6 +202,11 @@ export function AuthDialog({
           backendUrl: targetUrl,
           backendToken: res.token,
         });
+        await cloudSync.storePasswordCredential({
+          id: email.trim(),
+          password,
+          name: res?.user?.displayName || displayName || email.trim(),
+        });
         onAuthSuccess(res.user);
         dialogRef.current?.close();
       } else if (tab === 'register') {
@@ -211,6 +216,11 @@ export function AuthDialog({
           return;
         }
         const res = await api.register({ email, displayName, password }, targetUrl);
+        await cloudSync.storePasswordCredential({
+          id: email.trim(),
+          password,
+          name: displayName || email.trim(),
+        });
         setPassword('');
         setConfirmPassword('');
         setNotice({
@@ -226,6 +236,11 @@ export function AuthDialog({
           return;
         }
         const res = await api.resetPassword({ email, code: resetCode, newPassword: password }, targetUrl);
+        await cloudSync.storePasswordCredential({
+          id: email.trim(),
+          password,
+          name: displayName || email.trim(),
+        });
         setResetCode('');
         setPassword('');
         setConfirmPassword('');
@@ -254,6 +269,11 @@ export function AuthDialog({
           backendUrl: targetUrl,
           backendToken: res.token,
         });
+        await cloudSync.storePasswordCredential({
+          id: email.trim(),
+          password,
+          name: res?.user?.displayName || displayName || email.trim(),
+        });
         onAuthSuccess(res.user);
         dialogRef.current?.close();
       }
@@ -276,6 +296,8 @@ export function AuthDialog({
 
   const renderLiveBackendForm = () => (
     <form
+      method="post"
+      action="/biegatak/live-login"
       onSubmit={handleLiveSubmit}
       style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}
     >
@@ -375,6 +397,8 @@ export function AuthDialog({
             placeholder="Paste BIEGATAK_API_TOKEN from your VM .env"
             required
             autoComplete="off"
+            data-1p-ignore="true"
+            data-lpignore="true"
           />
         </div>
       )}
@@ -400,12 +424,14 @@ export function AuthDialog({
         <label htmlFor="auth-email">Email</label>
         <input
           id="auth-email"
+          name="username"
           type="email"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
           placeholder="runner@example.com"
           required
-          autoComplete="email"
+          autoComplete="username"
+          spellCheck={false}
         />
       </div>
 
@@ -431,6 +457,7 @@ export function AuthDialog({
         </label>
         <input
           id="auth-password"
+          name="password"
           type="password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -446,6 +473,7 @@ export function AuthDialog({
           <label htmlFor="auth-confirm-password">Confirm Password</label>
           <input
             id="auth-confirm-password"
+            name="confirm-password"
             type="password"
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
@@ -782,6 +810,8 @@ export function AuthDialog({
             Sign in with your PAWEL-DOS invite-only account (shared with Fieldwork) to sync your progress, encrypted API keys, and Live Backend connection across devices.
           </p>
           <form
+            method="post"
+            action="/biegatak/login"
             style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}
             onSubmit={async (e) => {
               e.preventDefault();
@@ -789,18 +819,37 @@ export function AuthDialog({
               setSubmitting(true);
               try {
                 if (cloudMode === 'invite' && inviteToken) {
-                  await cloudSync.acceptInvite(inviteToken, password);
+                  const user = await cloudSync.acceptInvite(inviteToken, password);
+                  const resolvedEmail = user?.email || email.trim();
+                  await cloudSync.storePasswordCredential({
+                    id: resolvedEmail,
+                    password,
+                    name: user?.name || resolvedEmail,
+                  });
                   onCloudAuthSuccess?.();
                   dialogRef.current?.close();
                 } else if (cloudMode === 'recovery') {
                   await cloudSync.completeRecoveryPassword(password);
+                  const currentCloud = cloudSync.getStatus().user;
+                  const resolvedEmail = currentCloud?.email || email.trim();
+                  await cloudSync.storePasswordCredential({
+                    id: resolvedEmail,
+                    password,
+                    name: currentCloud?.name || resolvedEmail,
+                  });
                   onCloudAuthSuccess?.();
                   dialogRef.current?.close();
                 } else if (cloudMode === 'forgot') {
                   await cloudSync.requestPasswordRecovery(email.trim());
                   setNotice({ kind: 'ok', text: 'Recovery email sent if that address exists.' });
                 } else {
-                  await cloudSync.login(email.trim(), password);
+                  const user = await cloudSync.login(email.trim(), password);
+                  const resolvedEmail = user?.email || email.trim();
+                  await cloudSync.storePasswordCredential({
+                    id: resolvedEmail,
+                    password,
+                    name: user?.name || resolvedEmail,
+                  });
                   onCloudAuthSuccess?.();
                   dialogRef.current?.close();
                 }
@@ -825,11 +874,22 @@ export function AuthDialog({
                 ))}
               </div>
             )}
+            {cloudMode === 'recovery' && (
+              <input
+                type="email"
+                name="username"
+                autoComplete="username"
+                value={cloudSync.getStatus().user?.email || email}
+                readOnly
+                hidden
+              />
+            )}
             {cloudMode !== 'invite' && cloudMode !== 'recovery' && (
               <div className="form-field">
                 <label htmlFor="cloud-auth-email">Email</label>
                 <input
                   id="cloud-auth-email"
+                  name="username"
                   type="email"
                   autoComplete="username"
                   spellCheck={false}
@@ -847,6 +907,7 @@ export function AuthDialog({
                 </label>
                 <input
                   id="cloud-auth-pw"
+                  name="password"
                   type="password"
                   autoComplete={cloudMode === 'signin' ? 'current-password' : 'new-password'}
                   required
