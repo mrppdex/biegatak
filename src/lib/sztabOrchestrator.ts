@@ -256,6 +256,28 @@ function formatStepsToIntervalsDescription(steps: OrchestratedWorkoutStep[]): st
     .join('\n');
 }
 
+export function formatSessionToIntervalsDescription(session: OrchestratedRunningSession): string {
+  if (Array.isArray(session.steps) && session.steps.length > 0) {
+    return formatStepsToIntervalsDescription(session.steps);
+  }
+  return (session.description || session.rationale || session.name || '').trim();
+}
+
+export function buildIntervalsUpsertPayloads(
+  sessions: OrchestratedRunningSession[],
+  defaultStartTime = '07:00',
+): IntervalsWorkoutPayload[] {
+  const timePart = /^\d{2}:\d{2}$/.test(defaultStartTime) ? `${defaultStartTime}:00` : '07:00:00';
+  return sessions.map((s) => ({
+    start_date_local: `${s.date}T${timePart}`,
+    category: 'WORKOUT',
+    type: 'Run',
+    name: s.name,
+    description: formatSessionToIntervalsDescription(s),
+    external_id: s.externalId || s.id,
+  }));
+}
+
 function scaleRunningSession(
   session: OrchestratedRunningSession,
   scale: number,

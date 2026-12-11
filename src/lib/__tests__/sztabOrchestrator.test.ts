@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildIntervalsUpsertPayloads,
   enforceWeeklyKmAndLongRunCap,
+  formatSessionToIntervalsDescription,
   proposeRunningMicrocycle,
   validateRunningWorkoutSteps,
 } from '../sztabOrchestrator.ts';
@@ -298,5 +300,51 @@ describe('BiegaTak Sztab orchestrator & coachStore.orchestratedPlan sync', () =>
     const cappedTotal = Number(capped.sessions.reduce((s, x) => s + x.distanceKm, 0).toFixed(1));
     assert.ok(cappedTotal <= 65, `Expected cappedTotal <= 65, got ${cappedTotal}`);
     assert.ok(capped.warnings.length >= 2);
+  });
+
+  it('formats sessions and builds Intervals.icu bulk upsert payloads', () => {
+    const sessions = [
+      {
+        id: 'bt-1',
+        date: '2026-12-12',
+        name: 'Threshold 4x6m',
+        modality: 'run_threshold' as const,
+        durationMin: 56,
+        distanceKm: 11.5,
+        intensity: 'high' as const,
+        description: 'stale description',
+        steps: [
+          { label: 'Warmup', durationMin: 15, targetType: 'hr' as const, targetValue: '74-84% LTHR' },
+          { label: 'Threshold', durationMin: 24, targetType: 'pace' as const, targetValue: '4:05-4:13/km' },
+        ],
+        externalId: 'sztab-bt-1',
+      },
+      {
+        id: 'bt-2',
+        date: '2026-12-13',
+        name: 'Easy Recovery',
+        modality: 'recovery' as const,
+        durationMin: 35,
+        distanceKm: 6.5,
+        intensity: 'low' as const,
+        description: '',
+        rationale: 'Keep cadence light',
+        steps: [],
+      },
+    ];
+
+    const desc1 = formatSessionToIntervalsDescription(sessions[0]);
+    assert.equal(desc1, '- Warmup 15m 74-84% LTHR\n- Threshold 24m 4:05-4:13/km');
+    const desc2 = formatSessionToIntervalsDescription(sessions[1]);
+    assert.equal(desc2, 'Keep cadence light');
+
+    const payloads = buildIntervalsUpsertPayloads(sessions, '06:30');
+    assert.equal(payloads.length, 2);
+    assert.equal(payloads[0].start_date_local, '2026-12-12T06:30:00');
+    assert.equal(payloads[0].category, 'WORKOUT');
+    assert.equal(payloads[0].type, 'Run');
+    assert.equal(payloads[0].external_id, 'sztab-bt-1');
+    assert.equal(payloads[0].description, desc1);
+    assert.equal(payloads[1].external_id, 'bt-2');
   });
 });

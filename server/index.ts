@@ -36,6 +36,7 @@ import {
   syncOverview,
   syncRoutePolylines,
   getActivityBundle,
+  upsertPlannedWorkouts,
 } from './intervals.js';
 import { buildRollups, extractBestEffortsFromPaceCurves } from './analytics.js';
 import {
@@ -852,6 +853,20 @@ app.post('/api/coach/chat', async (req, res) => {
   } finally {
     clearInterval(keepalive);
     res.end();
+  }
+});
+
+app.post('/api/coach/actions/upsert', async (req, res) => {
+  try {
+    const workouts = req.body?.workouts;
+    if (!Array.isArray(workouts) || workouts.length === 0) {
+      res.status(400).json({ error: 'Non-empty workouts array is required.' });
+      return;
+    }
+    const events = await upsertPlannedWorkouts(workouts);
+    res.json({ ok: true, count: events.length, events });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to upsert workouts on Intervals.icu' });
   }
 });
 

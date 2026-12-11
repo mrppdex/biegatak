@@ -6,7 +6,8 @@ import {
   getSnapshotPendingSztabPlan,
   setSnapshotOrchestratedPlan,
 } from '../data/snapshotCoach';
-import { loadRuntimeConfig, normalizeBackendUrl } from '../lib/runtimeConfig';
+import { getEffectiveBackendUrl, loadRuntimeConfig } from '../lib/runtimeConfig';
+import { buildIntervalsUpsertPayloads } from '../lib/sztabOrchestrator';
 import type { OrchestratedPlan, PendingSztabPlan } from '../types/coach';
 
 interface SztabOrchestratedBannerProps {
@@ -34,7 +35,7 @@ export function SztabOrchestratedBanner({
     pendingSztabPlan ?? getSnapshotPendingSztabPlan(),
   );
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
-  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const [pushStatus, setPushStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [pushing, setPushing] = useState(false);
 
   useEffect(() => {
@@ -83,11 +84,13 @@ export function SztabOrchestratedBanner({
     const res = decideSnapshotPendingSztabPlan({ mode, selectedIds: chosen });
     setStoredPending(null);
     setStoredPlan(res.orchestratedPlan);
-    setPushStatus(
-      mode === 'reject_all'
-        ? 'Pending SZTAB proposal rejected.'
-        : `Accepted ${res.acceptedSessions.length} session(s) into active plan.`,
-    );
+    setPushStatus({
+      kind: 'ok',
+      text:
+        mode === 'reject_all'
+          ? 'Pending SZTAB proposal rejected.'
+          : `Accepted ${res.acceptedSessions.length} session(s) into active plan.`,
+    });
   };
 
   const handlePushAcceptedToIntervals = async () => {
@@ -95,9 +98,13 @@ export function SztabOrchestratedBanner({
     setPushing(true);
     setPushStatus(null);
     const cfg = loadRuntimeConfig();
+    const workouts = buildIntervalsUpsertPayloads(plan.sessions);
     try {
+      let uploadedViaNetlify = false;
+      let shouldFallbackToNetlify = cfg.mode !== 'live';
+
       if (cfg.mode === 'live') {
-        const baseUrl = normalizeBackendUrl(cfg.backendUrl || '');
+        const baseUrl = getEffectiveBackendUrl(cfg);
         const endpoint = baseUrl ? `${baseUrl}/api/coach/actions/upsert` : '/api/coach/actions/upsert';
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -105,19 +112,47 @@ export function SztabOrchestratedBanner({
             'Content-Type': 'application/json',
             ...(cfg.backendToken ? { Authorization: `Bearer ${cfg.backendToken}` } : {}),
           },
-          body: JSON.stringify({
-            workouts: plan.sessions.map((s) => ({
-              start_date_local: `${s.date}T07:00:00`,
-              category: 'WORKOUT',
-              type: 'Run',
-              name: s.name,
-              description: s.description,
-              external_id: s.externalId || s.id,
-            })),
-          }),
+          body: JSON.stringify({ workouts }),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (res.status === 404) {
+          shouldFallbackToNetlify = true;
+        } else if (!res.ok) {
+          const errBody = await res.json().catch(() => null);
+          throw new Error(errBody?.error || `HTTP ${res.status}`);
+        }
       }
+
+      if (shouldFallbackToNetlify) {
+        const netRes = await fetch('/api/intervals/workouts/upsert', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workouts }),
+        });
+        if (!netRes.ok) {
+          const errBody = await netRes.json().catch(() => null);
+          throw new Error(
+            errBody?.error ||
+              (netRes.status === 401
+                ? 'Sign in to Cloud Sync and save your Intervals.icu API key & Athlete ID in Settings to push workouts.'
+                : `Intervals.icu upload failed (HTTP ${netRes.status})`),
+          );
+        }
+        uploadedViaNetlify = true;
+      }
+
+      if (uploadedViaNetlify && cfg.mode === 'live') {
+        const baseUrl = getEffectiveBackendUrl(cfg);
+        const syncEndpoint = baseUrl ? `${baseUrl}/api/sync` : '/api/sync';
+        void fetch(syncEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(cfg.backendToken ? { Authorization: `Bearer ${cfg.backendToken}` } : {}),
+          },
+        }).catch(() => {});
+      }
+
       const nextPlan: OrchestratedPlan = {
         ...plan,
         updatedAt: new Date().toISOString(),
@@ -125,13 +160,15 @@ export function SztabOrchestratedBanner({
       };
       setSnapshotOrchestratedPlan(nextPlan);
       setStoredPlan(nextPlan);
-      setPushStatus(
-        cfg.mode === 'live'
-          ? `Pushed ${plan.sessions.length} accepted workout(s) to Intervals.icu.`
-          : `Staged ${plan.sessions.length} accepted workout(s) for Intervals.icu (connect Live Backend in Settings to upload).`,
-      );
+      setPushStatus({
+        kind: 'ok',
+        text: `Pushed ${plan.sessions.length} accepted workout(s) to Intervals.icu.`,
+      });
     } catch (err: any) {
-      setPushStatus(err?.message || 'Failed to push accepted workouts to Intervals.icu.');
+      setPushStatus({
+        kind: 'error',
+        text: err?.message || 'Failed to push accepted workouts to Intervals.icu.',
+      });
     } finally {
       setPushing(false);
     }
@@ -333,8 +370,14 @@ export function SztabOrchestratedBanner({
         </div>
 
         {pushStatus && (
-          <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--accent-mint)' }}>
-            {pushStatus}
+          <div
+            className="mono"
+            style={{
+              fontSize: '0.72rem',
+              color: pushStatus.kind === 'error' ? 'var(--accent-crimson, #f87171)' : 'var(--accent-mint)',
+            }}
+          >
+            {pushStatus.text}
           </div>
         )}
 

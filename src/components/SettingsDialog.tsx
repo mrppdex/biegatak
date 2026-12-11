@@ -280,6 +280,17 @@ export function SettingsDialog({
         if (Object.keys(secretsToSave).length > 0) {
           await cloudSync.saveSecrets(secretsToSave).catch(() => {});
         }
+        if (athleteId.trim() || apiKey.trim()) {
+          const intervalsSecrets: Record<string, string> = {};
+          if (athleteId.trim()) intervalsSecrets.intervals_athlete_id = athleteId.trim();
+          if (apiKey.trim()) intervalsSecrets.intervals_api_key = apiKey.trim();
+          await fetch('/api/sync/secrets', {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ secrets: intervalsSecrets }),
+          }).catch(() => {});
+        }
         cloudSync.schedulePush(200);
       }
 
