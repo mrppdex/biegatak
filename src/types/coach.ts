@@ -506,7 +506,8 @@ export interface CrossAppPeerNote {
     | 'goal_alignment';
   priority: 'low' | 'medium' | 'high';
   message: string;
-  context_json?: Record<string, unknown>;
+  context?: Record<string, unknown> | string | null;
+  context_json?: Record<string, unknown> | string | null;
   dedupe_key?: string | null;
   created_at: string;
   expires_at: string;

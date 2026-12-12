@@ -767,7 +767,7 @@ export function decideSnapshotPendingSztabPlan(options: {
           orchestratedBy: 'sztab',
           acceptanceStatus: decisions[s.id],
           status: decisions[s.id],
-          deepLink: `/biegatak/?coach=1&planDate=${encodeURIComponent(s.date)}`,
+          deepLink: `/biegatak/dist/index.html#/coach?plan=${encodeURIComponent(s.date)}`,
         });
       }
       const nextCal: SharedCalendarPayload = {

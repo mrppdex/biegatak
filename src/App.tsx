@@ -14,6 +14,17 @@ import { AuthDialog } from './components/AuthDialog';
 import { IntervalsOnboardingCard } from './components/IntervalsOnboardingCard';
 import { CommandCenter } from './components/CommandCenter/CommandCenter';
 
+declare const __APP_VERSION__: string;
+declare const __APP_GIT_DATE__: string | null;
+
+const BUILD_APP_VERSION = typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__ ? __APP_VERSION__ : '1.0.0';
+const BUILD_APP_GIT_DATE =
+  typeof __APP_GIT_DATE__ !== 'undefined' &&
+  typeof __APP_GIT_DATE__ === 'string' &&
+  /^\d{4}-\d{2}-\d{2}$/.test(__APP_GIT_DATE__)
+    ? __APP_GIT_DATE__
+    : null;
+
 const RunView = lazy(() => import('./components/RunView/RunView').then((m) => ({ default: m.RunView })));
 const PatternLab = lazy(() => import('./components/PatternLab/PatternLab').then((m) => ({ default: m.PatternLab })));
 const CoachView = lazy(() => import('./components/Coach/CoachView').then((m) => ({ default: m.CoachView })));
@@ -52,9 +63,20 @@ function parseHash(): RouteState {
     if (qIdx >= 0) {
       const qs = new URLSearchParams(h.slice(qIdx + 1));
       initialRunId = qs.get('run');
-      initialPlanDate = qs.get('plan');
+      initialPlanDate = qs.get('plan') || qs.get('planDate');
     }
     return { page: 'coach', runId: null, initialRunId, initialPlanDate };
+  }
+  if ((!h || h === '#' || h === '#/') && typeof window !== 'undefined' && window.location.search) {
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get('coach') === '1' || qs.has('planDate') || qs.has('plan')) {
+      return {
+        page: 'coach',
+        runId: null,
+        initialRunId: qs.get('run'),
+        initialPlanDate: qs.get('planDate') || qs.get('plan'),
+      };
+    }
   }
   return { page: 'command', runId: null };
 }
@@ -82,6 +104,32 @@ export function App() {
   const [authInitialMode, setAuthInitialMode] = useState<'cloud' | 'invite' | 'recovery' | 'live'>('cloud');
   const [inviteToken, setInviteToken] = useState<string>('');
   const [intervalsConfigured, setIntervalsConfigured] = useState(true);
+  const [appMeta, setAppMeta] = useState<{ version: string; gitUpdatedAt: string | null }>({
+    version: BUILD_APP_VERSION,
+    gitUpdatedAt: BUILD_APP_GIT_DATE,
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/shared/app-versions.json', { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const entry = data?.apps?.biegatak;
+        if (!entry || typeof entry !== 'object') return;
+        const nextVersion =
+          typeof entry.version === 'string' && entry.version.trim() ? entry.version.trim() : BUILD_APP_VERSION;
+        const remoteDate =
+          typeof entry.gitUpdatedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(entry.gitUpdatedAt.trim())
+            ? entry.gitUpdatedAt.trim()
+            : null;
+        setAppMeta((prev) => ({
+          version: nextVersion,
+          gitUpdatedAt: remoteDate ?? prev.gitUpdatedAt,
+        }));
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
 
   const updateConfig = useCallback((next: ViewConfig) => {
     setConfig(next);
@@ -570,6 +618,26 @@ export function App() {
         onDisconnectLiveBackend={handleDisconnectLiveBackend}
         onOpenSettings={() => setSettingsOpen(true)}
       />
+
+      <footer
+        style={{
+          borderTop: '1px solid var(--border-subtle)',
+          padding: '0.55rem max(0.85rem, var(--safe-right)) max(0.65rem, var(--safe-bottom)) max(0.85rem, var(--safe-left))',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '0.5rem',
+          fontSize: '0.7rem',
+          color: 'var(--text-muted)',
+          background: 'var(--bg-canvas)',
+        }}
+      >
+        <span className="mono">BiegaTak · Topographic Running Telemetry</span>
+        <span className="mono" data-testid="app-version-meta">
+          v{appMeta.version} · {appMeta.gitUpdatedAt ? `updated ${appMeta.gitUpdatedAt}` : 'git date unavailable'}
+        </span>
+      </footer>
     </div>
   );
 }
