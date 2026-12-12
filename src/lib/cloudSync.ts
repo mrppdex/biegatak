@@ -7,6 +7,7 @@ import {
   logout,
   oauthLogin,
   onAuthChange,
+  refreshSession,
   requestPasswordRecovery,
   signup,
   updateUser,
@@ -100,7 +101,7 @@ function emitStatus(patch: Partial<CloudSyncStatus>): void {
   for (const fn of listeners) fn(currentStatus);
 }
 
-async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiJson<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
   const res = await fetch(path, {
     credentials: 'same-origin',
     ...init,
@@ -109,6 +110,12 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
+  if (res.status === 401 && allowRefresh) {
+    const refreshed = await refreshSession().catch(() => null);
+    if (refreshed) {
+      return apiJson<T>(path, init, false);
+    }
+  }
   const text = await res.text();
   let data: any = null;
   try {
@@ -219,11 +226,52 @@ async function syncSecretsOnHydrate(): Promise<void> {
   }
 }
 
+export function parsePeerNoteContext(note: unknown): Record<string, unknown> | null {
+  if (!note || typeof note !== 'object') return null;
+  const raw = (note as any).context ?? (note as any).context_json;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+}
+
+export function normalizeCrossAppNote<T extends Record<string, any>>(note: T): T {
+  if (!note || typeof note !== 'object') return note;
+  const parsedContext = parsePeerNoteContext(note);
+  if (!parsedContext) return note;
+  return {
+    ...note,
+    context: parsedContext,
+    context_json: parsedContext,
+  };
+}
+
+function normalizeCrossAppContext(ctx: CrossAppContextSummary | null): CrossAppContextSummary | null {
+  if (!ctx || typeof ctx !== 'object') return null;
+  return {
+    ...ctx,
+    activePeerNotes: Array.isArray(ctx.activePeerNotes)
+      ? ctx.activePeerNotes.map((n) => normalizeCrossAppNote(n))
+      : [],
+    ...(Array.isArray(ctx.recentSentNotes)
+      ? { recentSentNotes: ctx.recentSentNotes.map((n) => normalizeCrossAppNote(n)) }
+      : {}),
+  };
+}
+
 export function getCachedCrossAppContext(): CrossAppContextSummary | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(CROSS_APP_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as CrossAppContextSummary) : null;
+    return raw ? normalizeCrossAppContext(JSON.parse(raw) as CrossAppContextSummary) : null;
   } catch {
     return null;
   }
@@ -232,7 +280,7 @@ export function getCachedCrossAppContext(): CrossAppContextSummary | null {
 function writeCachedCrossApp(ctx: CrossAppContextSummary | null): void {
   if (typeof window === 'undefined' || !ctx) return;
   try {
-    window.localStorage.setItem(CROSS_APP_CACHE_KEY, JSON.stringify(ctx));
+    window.localStorage.setItem(CROSS_APP_CACHE_KEY, JSON.stringify(normalizeCrossAppContext(ctx)));
   } catch {
     // ignore
   }
@@ -323,6 +371,7 @@ export async function storePasswordCredential(input: {
 
 export const cloudSync = {
   storePasswordCredential,
+  refreshSession: () => refreshSession().catch(() => null),
   subscribe(fn: Listener): () => void {
     listeners.add(fn);
     fn(currentStatus);
@@ -393,7 +442,9 @@ export const cloudSync = {
   async signup(email: string, password: string): Promise<CloudUser> {
     const u = await signup(email, password);
     const mapped: CloudUser = { id: u.id, email: u.email ?? '', name: u.name, roles: u.roles };
+    emitStatus({ user: mapped, state: 'idle' });
     await cloudSync.syncNow('hydrate');
+    await cloudSync.refreshCrossAppContext().catch(() => {});
     return mapped;
   },
 
@@ -529,7 +580,10 @@ export const cloudSync = {
               ? mergeBiegatakLocalAndRemote(readLocalSnapshot(), err.data.serverState)
               : readLocalSnapshot();
             writeLocalSnapshot(merged);
-            const retry = await pushAttempt(merged, Number(err.data.serverRevision || 0));
+            const retry = await pushAttempt(
+              merged,
+              Number(err.data.serverRevision ?? err.data.revision ?? 0),
+            );
             writeRevision(retry.revision);
             emitStatus({
               state: 'synced',
@@ -619,7 +673,8 @@ export const cloudSync = {
     }
     try {
       await flushCrossAppQueue();
-      const ctx = await apiJson<CrossAppContextSummary>('/api/coach/context?app=biegatak&days=14');
+      const rawCtx = await apiJson<CrossAppContextSummary>('/api/coach/context?app=biegatak&days=14');
+      const ctx = normalizeCrossAppContext(rawCtx);
       writeCachedCrossApp(ctx);
       return ctx;
     } catch {

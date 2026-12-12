@@ -6,6 +6,7 @@ import {
   getSnapshotPendingSztabPlan,
   setSnapshotOrchestratedPlan,
 } from '../data/snapshotCoach';
+import { cloudSync } from '../lib/cloudSync';
 import { getEffectiveBackendUrl, loadRuntimeConfig } from '../lib/runtimeConfig';
 import { buildIntervalsUpsertPayloads } from '../lib/sztabOrchestrator';
 import type { OrchestratedPlan, PendingSztabPlan } from '../types/coach';
@@ -22,6 +23,26 @@ const TIER_LABEL: Record<OrchestratedPlan['priorityTier'], string> = {
   maintenance: 'Maintenance',
   excluded: 'Excluded',
 };
+
+function readSameOriginIntervalsCredentials(): { apiKey?: string; athleteId?: string } {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem('sztab_state_v1');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    const apiKey =
+      typeof parsed?.localApiKeys?.intervalsApiKey === 'string'
+        ? parsed.localApiKeys.intervalsApiKey.trim() || undefined
+        : undefined;
+    const athleteId =
+      typeof parsed?.localApiKeys?.intervalsAthleteId === 'string'
+        ? parsed.localApiKeys.intervalsAthleteId.trim() || undefined
+        : undefined;
+    return { apiKey, athleteId };
+  } catch {
+    return {};
+  }
+}
 
 export function SztabOrchestratedBanner({
   orchestratedPlan,
@@ -123,20 +144,50 @@ export function SztabOrchestratedBanner({
       }
 
       if (shouldFallbackToNetlify) {
-        const netRes = await fetch('/api/intervals/workouts/upsert', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workouts }),
-        });
+        const creds = readSameOriginIntervalsCredentials();
+        let resolvedAthleteId = creds.athleteId;
+        if (cfg.mode === 'live' && !resolvedAthleteId) {
+          try {
+            const baseUrl = getEffectiveBackendUrl(cfg);
+            const cfgEndpoint = baseUrl ? `${baseUrl}/api/config` : '/api/config';
+            const cfgRes = await fetch(cfgEndpoint, {
+              headers: cfg.backendToken ? { Authorization: `Bearer ${cfg.backendToken}` } : undefined,
+            });
+            if (cfgRes.ok) {
+              const cfgData = await cfgRes.json().catch(() => null);
+              if (typeof cfgData?.athleteId === 'string' && cfgData.athleteId.trim()) {
+                resolvedAthleteId = cfgData.athleteId.trim();
+              }
+            }
+          } catch {
+            // silent catch
+          }
+        }
+        const postToNetlify = () =>
+          fetch('/api/intervals/workouts/upsert', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              workouts,
+              ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
+              ...(resolvedAthleteId ? { athleteId: resolvedAthleteId } : {}),
+            }),
+          });
+
+        let netRes = await postToNetlify();
+        if (netRes.status === 401) {
+          await cloudSync.refreshSession();
+          netRes = await postToNetlify();
+        }
         if (!netRes.ok) {
+          if (netRes.status === 401) {
+            throw new Error(
+              'Your PAWEL-DOS Cloud Sync session expired (401). Sign in again via Account / Cloud Sync, then retry pushing to Intervals.icu.',
+            );
+          }
           const errBody = await netRes.json().catch(() => null);
-          throw new Error(
-            errBody?.error ||
-              (netRes.status === 401
-                ? 'Sign in to Cloud Sync and save your Intervals.icu API key & Athlete ID in Settings to push workouts.'
-                : `Intervals.icu upload failed (HTTP ${netRes.status})`),
-          );
+          throw new Error(errBody?.error || `Intervals.icu upload failed (HTTP ${netRes.status})`);
         }
         uploadedViaNetlify = true;
       }
@@ -351,7 +402,7 @@ export function SztabOrchestratedBanner({
               </button>
             )}
             <a
-              href="/sztab/"
+              href="/sztab/dist/index.html"
               className="btn btn-ghost"
               style={{
                 height: 28,
