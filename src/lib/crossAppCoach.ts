@@ -178,6 +178,7 @@ export function normalizeRunActivityToLoadEvent(act: ActivitySummary): CrossAppL
     metadata: {
       name: act.name,
       avgHr: act.average_heartrate ?? null,
+      origin: 'sync',
     },
   };
 }
