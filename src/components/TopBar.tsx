@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Bot,
   BrainCircuit,
-  Calendar,
   Compass,
   LayoutDashboard,
   LogIn,
@@ -39,7 +38,6 @@ interface TopBarProps {
   lastSyncAt: string | null;
   onSync: () => void;
   onOpenSettings: () => void;
-  onOpenCalendar?: () => void;
   onOpenAuth: () => void;
   onSignOut?: () => void;
   onOpenLayers?: () => void;
@@ -66,7 +64,6 @@ export function TopBar({
   lastSyncAt,
   onSync,
   onOpenSettings,
-  onOpenCalendar,
   onOpenAuth,
   onOpenLayers,
 }: TopBarProps) {
@@ -480,19 +477,6 @@ export function TopBar({
             >
               <LogIn size={14} aria-hidden="true" />
               <span>Sign In</span>
-            </button>
-          )}
-
-          {onOpenCalendar && (
-            <button
-              type="button"
-              className="btn btn-ghost"
-              onClick={onOpenCalendar}
-              aria-label="Calendar"
-              title="Cross-App 7/14-Day Training Calendar"
-            >
-              <Calendar size={15} aria-hidden="true" />
-              <span className="sync-btn-label">Calendar</span>
             </button>
           )}
 

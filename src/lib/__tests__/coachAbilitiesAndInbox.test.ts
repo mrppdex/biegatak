@@ -1,16 +1,15 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { enforceCurrentAbilityPaceCeiling } from '../sztabOrchestrator.ts';
+import { enforceCurrentAbilityPaceCeiling } from '../runningPlanUtils.ts';
+import { mergeCoachDashboardWithHydratedStore } from '../api.ts';
 import {
   addSnapshotCoachMemory,
   autoEstimateAbilitiesFromRuns,
-  decideSnapshotPendingSztabPlan,
   detectDurableMemoryCandidate,
+  getHydratedSnapshotCoachState,
   getSnapshotCoachDashboard,
   getSnapshotOrchestratedPlan,
-  getSnapshotPendingSztabPlan,
   setSnapshotOrchestratedPlan,
-  setSnapshotPendingSztabPlan,
 } from '../../data/snapshotCoach.ts';
 import type { CoachProfile, OrchestratedRunningSession } from '../../types/coach.ts';
 
@@ -30,7 +29,7 @@ function createMemoryStorage() {
   };
 }
 
-describe('Hard pace ceiling, SZTAB plan acceptance, and memory opt-in staging', () => {
+describe('Hard pace ceiling, MCP plan hydration, live cloudStore merge, and memory opt-in', () => {
   let prevWindow: any;
 
   beforeEach(() => {
@@ -109,102 +108,74 @@ describe('Hard pace ceiling, SZTAB plan acceptance, and memory opt-in staging', 
     assert.ok(est.profile.abilities?.weeklyKmCap && est.profile.abilities.weeklyKmCap >= 20);
   });
 
-  it('supports non-destructive pending SZTAB inbox and partial/whole acceptance', () => {
-    // Seed an existing active session on 2026-12-08
+  it('hydrates MCP coach plan (orchestratedBy: running, origin: coach) and merges cloudStore into live dashboard', () => {
     setSnapshotOrchestratedPlan({
-      id: 'active-1',
-      orchestratedBy: 'sztab',
-      priorityTier: 'secondary_build',
-      weekStart: '2026-12-07',
-      weekEnd: '2026-12-13',
-      syncedAt: '2026-12-07T08:00:00Z',
-      updatedAt: '2026-12-07T08:00:00Z',
-      rationale: 'Existing active plan',
-      mode: 'snapshot',
-      sessions: [
-        {
-          id: 'keep-mon',
-          date: '2026-12-08',
-          name: 'Existing Monday Easy',
-          modality: 'run_easy',
-          durationMin: 40,
-          distanceKm: 8,
-          intensity: 'low',
-          description: '- Easy 40m 74-84% LTHR',
-          steps: [{ label: 'Easy', durationMin: 40, targetType: 'hr', targetValue: '74-84% LTHR' }],
-        },
-      ],
-    });
-
-    // Stage a pending SZTAB plan for Wed & Fri
-    setSnapshotPendingSztabPlan({
-      id: 'sztab-run-2026-12-07',
-      proposalId: 'prop-42',
-      pushedAt: '2026-12-07T09:00:00Z',
-      orchestratedBy: 'sztab',
+      id: 'mcp-run-2026-12-14',
+      orchestratedBy: 'running',
+      origin: 'coach',
+      ownership: 'coach_editable',
       priorityTier: 'primary_peak',
-      weekStart: '2026-12-07',
-      weekEnd: '2026-12-13',
-      syncedAt: '2026-12-07T09:00:00Z',
-      updatedAt: '2026-12-07T09:00:00Z',
-      rationale: 'Proposed microcycle',
-      mode: 'snapshot',
+      weekStart: '2026-12-14',
+      weekEnd: '2026-12-20',
+      syncedAt: '2026-12-14T08:00:00Z',
+      updatedAt: '2026-12-14T08:00:00Z',
+      rationale: 'MCP-written running microcycle',
+      mode: 'live',
       sessions: [
         {
-          id: 'prop-wed',
-          date: '2026-12-10',
-          name: 'Wednesday Threshold',
-          modality: 'run_threshold',
-          durationMin: 55,
-          distanceKm: 11.5,
-          intensity: 'high',
-          description: '- Threshold 20m 4:10/km',
-          steps: [{ label: 'Threshold', durationMin: 20, targetType: 'pace', targetValue: '4:10/km' }],
-        },
-        {
-          id: 'prop-fri',
-          date: '2026-12-12',
-          name: 'Friday Easy',
+          id: 'mcp-mon',
+          date: '2026-12-14',
+          name: 'Monday Aerobic Base',
           modality: 'run_easy',
           durationMin: 45,
-          distanceKm: 9,
+          distanceKm: 8.5,
           intensity: 'low',
           description: '- Easy 45m 74-84% LTHR',
           steps: [{ label: 'Easy', durationMin: 45, targetType: 'hr', targetValue: '74-84% LTHR' }],
+          origin: 'coach',
+          ownership: 'coach_editable',
         },
       ],
     });
 
-    // Active plan must remain untouched while pending is staged
-    assert.equal(getSnapshotOrchestratedPlan()?.sessions.length, 1);
-    assert.equal(getSnapshotPendingSztabPlan()?.sessions.length, 2);
-
-    // Partial accept: only prop-wed
-    const res = decideSnapshotPendingSztabPlan({ mode: 'accept_selected', selectedIds: ['prop-wed'] });
-    assert.equal(res.acceptedSessions.length, 1);
-    assert.equal(res.decisions['prop-wed'], 'accepted');
-    assert.equal(res.decisions['prop-fri'], 'rejected');
-
     const active = getSnapshotOrchestratedPlan();
-    assert.equal(active?.sessions.length, 2);
-    assert.ok(active?.sessions.some((s) => s.id === 'keep-mon'));
-    assert.ok(active?.sessions.some((s) => s.id === 'prop-wed'));
-    assert.equal(getSnapshotPendingSztabPlan(), null);
+    assert.equal(active?.orchestratedBy, 'running');
+    assert.equal(active?.origin, 'coach');
+    assert.equal(active?.sessions.length, 1);
 
-    // Verify sztab_acceptance_ledger_v1 & paweldos.sharedCalendar.v1
-    const ledger = JSON.parse((globalThis as any).window.localStorage.getItem('sztab_acceptance_ledger_v1'));
-    assert.equal(ledger['prop-wed'].status, 'accepted');
-    assert.equal(ledger['prop-fri'].status, 'rejected');
+    // Simulate live /api/coach/dashboard lacking MCP plan/standingRules/memory, merged with hydrated cloud coachStore
+    const liveDash = getSnapshotCoachDashboard();
+    liveDash.orchestratedPlan = null;
+    liveDash.profile = {
+      ...liveDash.profile,
+      standingRules: ['Never prescribe goal pace'],
+    };
+    liveDash.memories = [];
 
-    const sharedCal = JSON.parse((globalThis as any).window.localStorage.getItem('paweldos.sharedCalendar.v1'));
-    assert.equal(sharedCal.sessions.length, 2);
-    assert.equal(sharedCal.sessions.find((s: any) => s.id === 'prop-wed').acceptanceStatus, 'accepted');
-    assert.equal(sharedCal.sessions.find((s: any) => s.id === 'prop-wed').status, 'accepted');
-    assert.equal(sharedCal.sessions.find((s: any) => s.id === 'prop-fri').acceptanceStatus, 'rejected');
-    assert.equal(sharedCal.sessions.find((s: any) => s.id === 'prop-fri').status, 'rejected');
+    const hydrated = getHydratedSnapshotCoachState();
+    hydrated.profile = {
+      ...hydrated.profile,
+      athleteName: 'Pawel Piela',
+      standingRules: ['Keep Friday flexible'],
+    };
+    hydrated.memories = [
+      {
+        id: 105,
+        category: 'constraint',
+        fact: 'Prefer morning runs before 08:00',
+        source: 'mcp',
+        createdAt: '2026-12-14T07:00:00Z',
+      },
+    ];
+
+    const merged = mergeCoachDashboardWithHydratedStore(liveDash, hydrated);
+    assert.equal(merged.orchestratedPlan?.id, 'mcp-run-2026-12-14');
+    assert.equal(merged.orchestratedPlan?.origin, 'coach');
+    assert.ok(merged.profile.standingRules.includes('Keep Friday flexible'));
+    assert.ok(merged.memories.some((m) => m.id === 105));
   });
 
-  it('detects durable memory candidates without silent auto-save and mirrors on confirm', () => {
+  it('detects durable memory candidates without silent auto-save or sharedMemories mirror', () => {
     assert.equal(detectDurableMemoryCandidate('What is my HRV today?'), null);
 
     const candidate = detectDurableMemoryCandidate(
@@ -213,14 +184,8 @@ describe('Hard pace ceiling, SZTAB plan acceptance, and memory opt-in staging', 
     assert.ok(candidate);
     assert.equal(candidate.category, 'injury');
 
-    // Confirm save
     const saved = addSnapshotCoachMemory(candidate.category, candidate.fact);
     assert.equal(saved.ok, true);
-
-    const sharedRaw = (globalThis as any).window.localStorage.getItem('paweldos.sharedMemories.v1');
-    const shared = JSON.parse(sharedRaw);
-    assert.equal(shared.length, 1);
-    assert.equal(shared[0].source, 'biegatak');
-    assert.equal(shared[0].category, 'injury');
+    assert.equal((globalThis as any).window.localStorage.getItem('paweldos.sharedMemories.v1'), null);
   });
 });

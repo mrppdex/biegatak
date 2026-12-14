@@ -333,7 +333,6 @@ export interface CoachDashboardResponse {
   } | null;
   crossApp?: CrossAppContextSummary | null;
   orchestratedPlan?: OrchestratedPlan | null;
-  pendingSztabPlan?: PendingSztabPlan | null;
 }
 
 export interface OrchestratedWorkoutStep {
@@ -344,6 +343,9 @@ export interface OrchestratedWorkoutStep {
   targetValue: string;
   notes?: string;
 }
+
+export type PlanOrigin = 'coach' | 'sync' | 'athlete' | 'prior_plan';
+export type PlanOwnership = 'coach_editable' | 'athlete_owned' | 'sync_protected';
 
 export interface OrchestratedRunningSession {
   id: string;
@@ -361,11 +363,15 @@ export interface OrchestratedRunningSession {
   rationale?: string;
   externalId?: string;
   committedToIntervals?: boolean;
+  origin?: PlanOrigin;
+  ownership?: PlanOwnership;
 }
 
 export interface OrchestratedPlan {
   id: string;
-  orchestratedBy: 'sztab';
+  orchestratedBy: 'running' | 'coach' | 'athlete' | 'sztab' | string;
+  origin?: PlanOrigin;
+  ownership?: PlanOwnership;
   directiveId?: string;
   priorityTier: 'primary_peak' | 'secondary_build' | 'maintenance' | 'excluded';
   weekStart: string;
@@ -391,74 +397,6 @@ export interface FieldworkLoadEventMetadata {
   concurrentRunCautionHours?: number;
   methodsCited?: string[];
   [key: string]: unknown;
-}
-
-export interface SztabStrengthPlanSummary {
-  planId?: string;
-  directiveId?: string;
-  weekStart?: string;
-  weekEnd?: string;
-  priorityTier?: 'primary_peak' | 'secondary_build' | 'maintenance' | 'excluded';
-  plannedSessions?: number;
-  heavyLegDates?: string[];
-  cautionHours?: number;
-  focusMuscles?: string[];
-  difficultyScalePct?: number;
-  rationale?: string;
-  updatedAt?: string;
-}
-
-export type SztabSessionDecision = 'pending' | 'accepted' | 'rejected';
-
-export interface PendingSztabPlan extends OrchestratedPlan {
-  proposalId: string;
-  pushedAt: string;
-  decisions?: Record<string, SztabSessionDecision>;
-}
-
-export interface SharedCalendarSession {
-  id: string;
-  proposalId?: string;
-  sport: 'biegatak' | 'fieldwork' | 'cruxlab';
-  trackId?: string;
-  date: string;
-  slot?: string;
-  startTime?: string;
-  durationMin: number;
-  title: string;
-  focusLabel?: string;
-  intensity?: string;
-  specSummary?: string;
-  orchestratedBy?: string;
-  acceptanceStatus: 'pending' | 'accepted' | 'rejected' | 'active';
-  status?: 'pending' | 'accepted' | 'rejected' | 'active';
-  completed?: boolean;
-  deepLink: string;
-}
-
-export interface SharedCalendarPayload {
-  updatedAt: string;
-  weekStartIso: string;
-  proposalId?: string;
-  sessions: SharedCalendarSession[];
-}
-
-export interface SztabAcceptanceLedgerEntry {
-  sessionId: string;
-  proposalId: string;
-  sport: string;
-  date: string;
-  status: 'pending' | 'accepted' | 'rejected';
-  decidedAt: string;
-}
-
-export interface SharedMemoryItem {
-  id: string;
-  source: string;
-  category: string;
-  fact: string;
-  createdAt: string;
-  updatedAt: string;
 }
 export interface CrossAppLoadEvent {
   id?: string;
@@ -546,5 +484,4 @@ export interface CrossAppContextSummary {
   };
   activePeerNotes: CrossAppPeerNote[];
   recentSentNotes?: CrossAppPeerNote[];
-  strengthPlanSummary?: SztabStrengthPlanSummary | null;
 }

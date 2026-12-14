@@ -266,4 +266,52 @@ describe('BiegaTak cross-app coach & sync', () => {
     assert.equal(adjusted.recentCrossTraining48h[0].type, 'RockClimbing');
     assert.ok(adjusted.reasons[0].includes('CruxLab'));
   });
+
+  it('preserves origin/ownership/orchestratedBy on orchestratedPlan and honors plan-clear tombstones', () => {
+    const mcpPlan = {
+      id: 'mcp-plan-1',
+      orchestratedBy: 'running',
+      origin: 'coach',
+      ownership: 'coach_editable',
+      priorityTier: 'primary_peak',
+      weekStart: '2026-12-14',
+      weekEnd: '2026-12-20',
+      syncedAt: '2026-12-14T08:00:00Z',
+      updatedAt: '2026-12-14T08:00:00Z',
+      rationale: 'MCP plan',
+      mode: 'live',
+      sessions: [
+        {
+          id: 's-1',
+          date: '2026-12-15',
+          name: 'Easy Run',
+          modality: 'run_easy',
+          durationMin: 40,
+          distanceKm: 7.5,
+          intensity: 'low',
+          description: '- Easy 40m',
+          steps: [],
+          origin: 'coach',
+          ownership: 'coach_editable',
+        },
+      ],
+    };
+
+    const merged = mergeBiegatakLocalAndRemote(
+      { updatedAt: 1000, coachStore: {} },
+      { updatedAt: 2000, coachStore: { orchestratedPlan: mcpPlan } },
+    );
+    assert.equal(merged.coachStore.orchestratedPlan.orchestratedBy, 'running');
+    assert.equal(merged.coachStore.orchestratedPlan.origin, 'coach');
+    assert.equal(merged.coachStore.orchestratedPlan.ownership, 'coach_editable');
+    assert.equal(merged.coachStore.orchestratedPlan.sessions[0].origin, 'coach');
+
+    const clearedAt = Date.parse('2026-12-14T09:00:00Z');
+    const mergedCleared = mergeBiegatakLocalAndRemote(
+      { updatedAt: clearedAt, coachStore: { orchestratedPlan: null, orchestratedPlanClearedAt: clearedAt } },
+      { updatedAt: 2000, coachStore: { orchestratedPlan: mcpPlan } },
+    );
+    assert.equal(mergedCleared.coachStore.orchestratedPlan, null);
+    assert.equal(mergedCleared.coachStore.orchestratedPlanClearedAt, clearedAt);
+  });
 });

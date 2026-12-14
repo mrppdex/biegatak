@@ -15,6 +15,9 @@ import {
   autoEstimateAbilitiesFromRuns,
   updateSnapshotCoachProfile,
 } from '../../data/snapshotCoach';
+import { api } from '../../lib/api';
+import { loadRuntimeConfig } from '../../lib/runtimeConfig';
+import { getPlanOriginBadgeLabel } from '../CoachPlanBanner';
 import {
   formatCovariateForUnits,
   formatDistance,
@@ -36,7 +39,6 @@ interface CoachBriefingRailProps {
   onAskPrompt: (prompt: string) => void;
   onAddMemory: (category: string, fact: string) => Promise<void>;
   onDeleteMemory: (id: number) => Promise<void>;
-  onAckPeerNote?: (noteId: string) => Promise<void>;
 }
 
 export type RailTab = 'readiness' | 'weather' | 'aerobic' | 'abilities' | 'shoes' | 'memory';
@@ -78,7 +80,6 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
   onAskPrompt,
   onAddMemory,
   onDeleteMemory,
-  onAckPeerNote,
 }: CoachBriefingRailProps) {
   const [tab, setTab] = useState<RailTab>('readiness');
   const [memCat, setMemCat] = useState('finding');
@@ -135,8 +136,7 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
     );
   }
 
-  const { readiness, efficiency, shoes, weather, upcomingEvents, memories, todayForecast, crossApp } = dashboard;
-  const activeFieldworkNotes = crossApp?.activePeerNotes || [];
+  const { readiness, efficiency, shoes, weather, upcomingEvents, memories, todayForecast } = dashboard;
   const verdictPill =
     readiness.verdict === 'GREEN'
       ? 'pill-hit'
@@ -286,32 +286,6 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 </ul>
               )}
             </div>
-
-            {activeFieldworkNotes.length > 0 && (
-              <div className="coach-rail-section">
-                <div className="card-eyebrow">Cross-Lab Coach Notes</div>
-                {activeFieldworkNotes.map((note) => (
-                  <div key={note.id} className="coach-rail-note" style={{ marginBottom: 6 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <span className={`pill ${note.priority === 'high' ? 'pill-hot' : 'pill-warn'}`} style={{ fontSize: '0.62rem' }}>
-                        {note.from_app.toUpperCase()} · {note.priority.toUpperCase()} · {note.category.replace('_', ' ')}
-                      </span>
-                      {onAckPeerNote && (
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ fontSize: '0.66rem', padding: '0.15rem 0.45rem' }}
-                          onClick={() => void onAckPeerNote(note.id)}
-                        >
-                          Acknowledge
-                        </button>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '0.78rem', marginTop: 4, lineHeight: 1.4 }}>{note.message}</div>
-                  </div>
-                ))}
-              </div>
-            )}
 
             {todayForecast && (
               <div className="coach-rail-section">
@@ -474,11 +448,14 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: 260, overflowY: 'auto' }}>
                   {(dashboard.orchestratedPlan?.sessions ?? []).map((s) => (
-                    <div key={`sz-${s.id}`} className="coach-event-row">
+                    <div key={`plan-${s.id}`} className="coach-event-row">
                       <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--accent-amber)', display: 'flex', alignItems: 'center', gap: 6 }}>
                         <span>{s.date}</span>
-                        <span className="pill pill-sztab" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
-                          SZTAB
+                        <span className="pill pill-coach" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                          {getPlanOriginBadgeLabel(
+                            s.origin ?? dashboard.orchestratedPlan?.origin,
+                            dashboard.orchestratedPlan?.orchestratedBy,
+                          )}
                         </span>
                       </div>
                       <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</div>
@@ -607,6 +584,14 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 style={{ height: 26, padding: '0 0.55rem', fontSize: '0.68rem' }}
                 onClick={async () => {
                   const res = autoEstimateAbilitiesFromRuns({ persist: true });
+                  if (loadRuntimeConfig().mode === 'live') {
+                    await api
+                      .updateCoachProfile({
+                        physiology: res.profile.physiology,
+                        abilities: res.profile.abilities,
+                      })
+                      .catch(() => {});
+                  }
                   setAbilitiesNotice(
                     `Estimated VDOT ${res.estimated.vdotEstimate} (${formatSecToMmSs(res.estimated.thresholdPaceSecKm)}/km threshold, LTHR ${res.estimated.lthr} bpm) from ${res.estimated.benchmarkRunName} (${res.estimated.benchmarkDate}).`,
                   );
@@ -647,7 +632,7 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                 const parsedBenchDist = Number(benchDistInput);
                 const parsedBenchSec = parseDurationInput(benchTimeInput);
 
-                updateSnapshotCoachProfile((prev) => ({
+                const updated = updateSnapshotCoachProfile((prev) => ({
                   ...prev,
                   schedule: {
                     ...prev.schedule,
@@ -681,6 +666,16 @@ export const CoachBriefingRail = memo(function CoachBriefingRail({
                   },
                   goals: goalDrafts,
                 }));
+                if (loadRuntimeConfig().mode === 'live') {
+                  await api
+                    .updateCoachProfile({
+                      schedule: updated.profile.schedule,
+                      physiology: updated.profile.physiology,
+                      abilities: updated.profile.abilities,
+                      goals: updated.profile.goals,
+                    })
+                    .catch(() => {});
+                }
                 setAbilitiesNotice('Saved current abilities & goals profile.');
                 await onProfileUpdated?.();
               }}

@@ -20,8 +20,9 @@ import { cloudSync } from '../../lib/cloudSync';
 import { loadRuntimeConfig } from '../../lib/runtimeConfig';
 import {
   detectDurableMemoryCandidate,
-  mirrorMemoryToSharedMemories,
+  setSnapshotOrchestratedPlan,
 } from '../../data/snapshotCoach';
+import { isMcpCoachPlan, stampPlanAsAthleteOverride } from '../../lib/runningPlanUtils';
 import type { UnitSystem } from '../../types/intervals';
 import type {
   CoachActionRecord,
@@ -34,7 +35,7 @@ import type {
 import { CoachActionCard } from './CoachActionCard';
 import { CoachBriefingRail, type RailTab } from './CoachBriefingRail';
 import { CoachMarkdown } from './CoachMarkdown';
-import { SztabOrchestratedBanner } from '../SztabOrchestratedBanner';
+import { CoachPlanBanner } from '../CoachPlanBanner';
 
 interface CoachViewProps {
   units?: UnitSystem;
@@ -344,9 +345,25 @@ export function CoachView({
   };
 
   const handleApproveAction = async (id: string) => {
+    const activePlan = dashboard?.orchestratedPlan;
+    const mcpActive = isMcpCoachPlan(activePlan);
+    if (
+      mcpActive &&
+      typeof window !== 'undefined' &&
+      typeof window.confirm === 'function' &&
+      !window.confirm(
+        'An active MCP Coach Plan is present. Approving this local workout change will mark the plan as a local athlete override. Continue?',
+      )
+    ) {
+      return;
+    }
     try {
       const res = await api.approveCoachAction(id);
       setActionsById((prev) => ({ ...prev, [id]: res.action }));
+      if (mcpActive && activePlan) {
+        const stamped = stampPlanAsAthleteOverride(activePlan);
+        if (stamped) setSnapshotOrchestratedPlan(stamped);
+      }
       await loadDashboardAndThreads();
     } catch (err: any) {
       setStreamError(err?.message || 'Failed to approve coach action');
@@ -507,9 +524,8 @@ export function CoachView({
           </div>
         </div>
 
-        <SztabOrchestratedBanner
+        <CoachPlanBanner
           orchestratedPlan={dashboard?.orchestratedPlan}
-          pendingSztabPlan={dashboard?.pendingSztabPlan}
           compact
         />
 
@@ -522,7 +538,7 @@ export function CoachView({
                 key={rb.key}
                 type="button"
                 className="coach-routine-btn"
-                disabled={streaming || !dashboard?.configured}
+                disabled={streaming}
                 onClick={() => sendTurn({ routine: rb.key, forceNewThread: true })}
               >
                 <Icon size={13} />
@@ -684,10 +700,7 @@ export function CoachView({
                     if (!factToSave) return;
                     setSavingMemoryCandidate(true);
                     try {
-                      const res = await api.addCoachMemory(pendingMemory.category, factToSave);
-                      if (res?.memory) {
-                        mirrorMemoryToSharedMemories(res.memory);
-                      }
+                      await api.addCoachMemory(pendingMemory.category, factToSave);
                       cloudSync.scheduleSync();
                       setPendingMemory(null);
                       setEditingMemory(false);
@@ -797,10 +810,6 @@ export function CoachView({
         onAskPrompt={(prompt) => {
           setMobilePane('chat');
           sendTurn({ message: prompt });
-        }}
-        onAckPeerNote={async (noteId) => {
-          await cloudSync.ackPeerNote(noteId);
-          await loadDashboardAndThreads();
         }}
         onAddMemory={async (cat, fact) => {
           await api.addCoachMemory(cat, fact);

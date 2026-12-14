@@ -350,7 +350,7 @@ export function hasLocalUserData(snap: any): boolean {
     (m: any) => Number(m?.id || 0) >= 100,
   );
   const hasCustomProfile = Boolean(coach?.profile) && !isDemoBiegatakProfile(coach.profile);
-  const hasPlans = Boolean(coach?.orchestratedPlan || coach?.pendingSztabPlan);
+  const hasPlans = Boolean(coach?.orchestratedPlan);
   const hasShoeOverrides =
     Object.keys(coach?.shoeOverrides?.activityOverrides || {}).length > 0 ||
     Object.keys(coach?.shoeOverrides?.dateOverrides || {}).length > 0;

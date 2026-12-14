@@ -487,19 +487,17 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
   const remotePlan = isPlainObject(remoteCoach.orchestratedPlan) ? remoteCoach.orchestratedPlan : null;
   const localPlanTs = localPlan ? toMs(localPlan.updatedAt || localPlan.syncedAt) : 0;
   const remotePlanTs = remotePlan ? toMs(remotePlan.updatedAt || remotePlan.syncedAt) : 0;
-  const orchestratedPlan =
+  const clearedTs = Math.max(
+    toMs(localCoach.orchestratedPlanClearedAt),
+    toMs(remoteCoach.orchestratedPlanClearedAt),
+  );
+  const candidatePlan =
     localPlan && remotePlan
       ? (localPlanTs >= remotePlanTs ? localPlan : remotePlan)
       : (localPlan || remotePlan || null);
-
-  const localPending = isPlainObject(localCoach.pendingSztabPlan) ? localCoach.pendingSztabPlan : null;
-  const remotePending = isPlainObject(remoteCoach.pendingSztabPlan) ? remoteCoach.pendingSztabPlan : null;
-  const localPendingTs = localPending ? toMs(localPending.updatedAt || localPending.pushedAt || localPending.syncedAt) : 0;
-  const remotePendingTs = remotePending ? toMs(remotePending.updatedAt || remotePending.pushedAt || remotePending.syncedAt) : 0;
-  const pendingSztabPlan =
-    localPending && remotePending
-      ? (localPendingTs >= remotePendingTs ? localPending : remotePending)
-      : (localPending || remotePending || null);
+  const candidatePlanTs = Math.max(localPlanTs, remotePlanTs);
+  const orchestratedPlan =
+    candidatePlan && clearedTs > candidatePlanTs ? null : candidatePlan;
 
   const mergedSectionTs: Record<string, number> = {};
   for (const k of new Set([...Object.keys(localSectionTs), ...Object.keys(remoteSectionTs)])) {
@@ -530,7 +528,7 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
       messagesByThread,
       actionsById,
       orchestratedPlan,
-      pendingSztabPlan,
+      ...(clearedTs > 0 ? { orchestratedPlanClearedAt: clearedTs } : {}),
       shoeOverrides: {
         activityOverrides: {
           ...(remoteCoach.shoeOverrides?.activityOverrides || {}),

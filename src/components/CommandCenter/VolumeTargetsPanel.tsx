@@ -7,6 +7,7 @@ import {
   formatIntervalsWorkoutSteps,
   type PlannedWorkoutStepView,
 } from '../../lib/intervalsSteps';
+import { getPlanOriginBadgeLabel } from '../CoachPlanBanner';
 import type { ActivitySummary, CalendarEvent, RollupBucket, RunSettings, UnitSystem } from '../../types/intervals';
 
 interface PlannedWorkoutItem {
@@ -20,7 +21,7 @@ interface PlannedWorkoutItem {
   description?: string | null;
   pairedActivityId?: string | null;
   compliance: number | null;
-  isSztab: boolean;
+  planBadgeLabel?: string | null;
   steps: PlannedWorkoutStepView[];
 }
 
@@ -119,7 +120,7 @@ export function VolumeTargetsPanel({
         description: ev.description || doc?.description || null,
         pairedActivityId: ev.paired_activity_id ?? null,
         compliance: comp,
-        isSztab: false,
+        planBadgeLabel: null,
         steps,
       };
       const arr = byDate.get(date) ?? [];
@@ -127,7 +128,7 @@ export function VolumeTargetsPanel({
       byDate.set(date, arr);
     }
 
-    if (orchestratedPlan?.orchestratedBy === 'sztab' && Array.isArray(orchestratedPlan.sessions)) {
+    if (Array.isArray(orchestratedPlan?.sessions) && orchestratedPlan.sessions.length > 0) {
       for (const s of orchestratedPlan.sessions) {
         const steps: PlannedWorkoutStepView[] = (s.steps ?? []).map((st) => ({
           label: st.label,
@@ -137,8 +138,9 @@ export function VolumeTargetsPanel({
         const targetSummary =
           steps.find((st) => Boolean(st.targetText))?.targetText ||
           (s.intensity === 'high' ? '94-100% LTHR' : '72-88% LTHR');
-        const szItem: PlannedWorkoutItem = {
-          id: `sztab-${s.id}`,
+        const badgeLabel = getPlanOriginBadgeLabel(s.origin ?? orchestratedPlan.origin, orchestratedPlan.orchestratedBy);
+        const planItem: PlannedWorkoutItem = {
+          id: `plan-${s.id}`,
           date: s.date,
           name: s.name,
           typeLabel: MODALITY_LABELS[s.modality] ?? s.modality,
@@ -148,24 +150,24 @@ export function VolumeTargetsPanel({
           description: s.rationale || s.description,
           pairedActivityId: null,
           compliance: null,
-          isSztab: true,
+          planBadgeLabel: badgeLabel,
           steps,
         };
         const existing = byDate.get(s.date);
         if (existing && existing.length > 0 && !existing[0].pairedActivityId) {
           existing[0] = {
             ...existing[0],
-            name: szItem.name,
-            typeLabel: szItem.typeLabel,
-            distanceMeters: szItem.distanceMeters ?? existing[0].distanceMeters,
-            durationMin: szItem.durationMin ?? existing[0].durationMin,
-            targetSummary: szItem.targetSummary || existing[0].targetSummary,
-            description: szItem.description || existing[0].description,
-            isSztab: true,
-            steps: szItem.steps.length > 0 ? szItem.steps : existing[0].steps,
+            name: planItem.name,
+            typeLabel: planItem.typeLabel,
+            distanceMeters: planItem.distanceMeters ?? existing[0].distanceMeters,
+            durationMin: planItem.durationMin ?? existing[0].durationMin,
+            targetSummary: planItem.targetSummary || existing[0].targetSummary,
+            description: planItem.description || existing[0].description,
+            planBadgeLabel: badgeLabel,
+            steps: planItem.steps.length > 0 ? planItem.steps : existing[0].steps,
           };
         } else {
-          byDate.set(s.date, [...(existing ?? []), szItem]);
+          byDate.set(s.date, [...(existing ?? []), planItem]);
         }
       }
     }
@@ -349,9 +351,9 @@ export function VolumeTargetsPanel({
               <span className="mono" style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--accent-amber)' }}>
                 PLANNED TODAY · {todayIso}
               </span>
-              {todayWorkouts[0]?.isSztab && (
-                <span className="pill pill-sztab" style={{ padding: '0.08rem 0.45rem', fontSize: '0.62rem' }}>
-                  SZTAB
+              {todayWorkouts[0]?.planBadgeLabel && (
+                <span className="pill pill-coach" style={{ padding: '0.08rem 0.45rem', fontSize: '0.62rem' }}>
+                  {todayWorkouts[0].planBadgeLabel}
                 </span>
               )}
             </div>
@@ -430,9 +432,9 @@ export function VolumeTargetsPanel({
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          {w.isSztab && (
-                            <span className="pill pill-sztab" style={{ padding: '0.06rem 0.4rem', fontSize: '0.6rem' }}>
-                              SZTAB
+                          {w.planBadgeLabel && (
+                            <span className="pill pill-coach" style={{ padding: '0.06rem 0.4rem', fontSize: '0.6rem' }}>
+                              {w.planBadgeLabel}
                             </span>
                           )}
                           {isToday && (

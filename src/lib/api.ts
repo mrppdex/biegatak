@@ -35,8 +35,9 @@ import {
   saveRuntimeConfig,
 } from './runtimeConfig';
 import { snapshotApi } from '../data/snapshotApi';
+import { getHydratedSnapshotCoachState } from '../data/snapshotCoach';
 import { cloudSync, getCachedCrossAppContext } from './cloudSync';
-import { applyCrossAppToReadiness } from './crossAppCoach';
+import { applyCrossAppToReadiness, isDemoBiegatakProfile } from './crossAppCoach';
 
 export class LiveApiError extends Error {
   status: number;
@@ -261,6 +262,67 @@ export async function testLiveBackendConnection(rawUrl: string, rawToken?: strin
   };
 }
 
+export function mergeCoachDashboardWithHydratedStore(
+  dash: CoachDashboardResponse,
+  hydrated: ReturnType<typeof getHydratedSnapshotCoachState>,
+): CoachDashboardResponse {
+  const storeProfile = hydrated.profile;
+  const isRealStoreProfile = Boolean(storeProfile) && !isDemoBiegatakProfile(storeProfile);
+
+  const mergedProfile: CoachProfile = isRealStoreProfile
+    ? {
+        ...dash.profile,
+        ...storeProfile,
+        schedule: { ...dash.profile.schedule, ...(storeProfile.schedule || {}) },
+        physiology: { ...dash.profile.physiology, ...(storeProfile.physiology || {}) },
+        abilities: storeProfile.abilities ?? dash.profile.abilities,
+        goals:
+          Array.isArray(storeProfile.goals) && storeProfile.goals.length > 0
+            ? storeProfile.goals
+            : dash.profile.goals,
+        standingRules:
+          Array.isArray(storeProfile.standingRules) && storeProfile.standingRules.length > 0
+            ? Array.from(new Set([...(dash.profile.standingRules || []), ...storeProfile.standingRules]))
+            : dash.profile.standingRules,
+      }
+    : dash.profile;
+
+  const deletedMem = hydrated.deletedMemoryIds || {};
+  const memMap = new Map<string, CoachMemoryItem>();
+  for (const m of dash.memories || []) {
+    if (!m) continue;
+    if ((deletedMem[String(m.id ?? '')] || 0) > Date.parse(m.createdAt || '')) continue;
+    memMap.set(`${m.category || ''}|${String(m.fact || '').trim().toLowerCase()}`, m);
+  }
+  for (const m of hydrated.memories || []) {
+    if (!m || Number(m.id || 0) < 100) continue;
+    if ((deletedMem[String(m.id ?? '')] || 0) > Date.parse(m.createdAt || '')) continue;
+    const key = `${m.category || ''}|${String(m.fact || '').trim().toLowerCase()}`;
+    if (!memMap.has(key)) memMap.set(key, m);
+  }
+
+  const dashPlan = dash.orchestratedPlan ?? null;
+  const storePlan = hydrated.orchestratedPlan ?? null;
+  const toPlanMs = (p: any) => {
+    const t = Date.parse(String(p?.updatedAt || p?.syncedAt || ''));
+    return Number.isFinite(t) ? t : 0;
+  };
+  const clearedTs = Number(hydrated.orchestratedPlanClearedAt || 0);
+  const candidatePlan =
+    dashPlan && storePlan
+      ? (toPlanMs(storePlan) >= toPlanMs(dashPlan) ? storePlan : dashPlan)
+      : (storePlan || dashPlan);
+  const orchestratedPlan =
+    candidatePlan && clearedTs > toPlanMs(candidatePlan) ? null : candidatePlan;
+
+  return {
+    ...dash,
+    profile: mergedProfile,
+    memories: [...memMap.values()],
+    orchestratedPlan,
+  };
+}
+
 export const api = {
   getStatus: () =>
     isLiveMode()
@@ -438,9 +500,10 @@ export const api = {
     if (!isLiveMode()) return snapshotApi.getCoachDashboard();
     const dash = await liveJsonFetch<CoachDashboardResponse>('/api/coach/dashboard');
     const crossApp = getCachedCrossAppContext();
+    const merged = mergeCoachDashboardWithHydratedStore(dash, getHydratedSnapshotCoachState());
     return {
-      ...dash,
-      readiness: applyCrossAppToReadiness(dash.readiness, crossApp),
+      ...merged,
+      readiness: applyCrossAppToReadiness(merged.readiness, crossApp),
       crossApp,
     };
   },

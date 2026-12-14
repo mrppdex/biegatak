@@ -444,4 +444,44 @@ describe('BiegaTak #72/#81/#73 cloud sync, auth, and demo guards', () => {
     assert.equal(dash.profile.goals[0].distance, 'Marathon');
     assert.ok(dash.memories.some((m) => m.fact === 'Sub-20 5K'));
   });
+
+  it('signed-out zero-network guard: makes zero fetch requests when signed out', async () => {
+    const ls = createMemoryStorage();
+    (globalThis as any).window = {
+      localStorage: ls,
+      dispatchEvent: () => true,
+    };
+    let fetchCalls = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      throw new Error('Network should not be called when signed out');
+    }) as any;
+
+    try {
+      assert.equal(cloudSync.getStatus().user, null);
+      await cloudSync.refreshCrossAppContext();
+      const pushRes = await cloudSync.pushLoadEvents([
+        {
+          sourceApp: 'biegatak',
+          externalEventId: 'run-test-1',
+          occurredAt: '2026-12-14T08:00:00Z',
+          localDate: '2026-12-14',
+          durationMin: 45,
+          modality: 'run_easy',
+          rpe: 5,
+          loadScore: 50,
+          lowerBodyLoad: 50,
+          upperBodyLoad: 0,
+          fingerLoad: 0,
+          cardioLoad: 50,
+        },
+      ]);
+      assert.equal(pushRes.skipped, true);
+      await cloudSync.syncNow('hydrate');
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

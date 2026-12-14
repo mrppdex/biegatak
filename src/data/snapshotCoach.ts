@@ -11,14 +11,8 @@ import type {
   EfficiencyAndVdotReport,
   GeminiModelInfo,
   OrchestratedPlan,
-  PendingSztabPlan,
   ReadinessSnapshot,
-  SharedCalendarPayload,
-  SharedCalendarSession,
-  SharedMemoryItem,
   ShoeLedgerReport,
-  SztabAcceptanceLedgerEntry,
-  SztabSessionDecision,
 } from '../types/coach';
 import { loadRuntimeConfig, setLocalConfigUpdatedAt } from '../lib/runtimeConfig';
 import { cloudSync, getCachedCrossAppContext } from '../lib/cloudSync';
@@ -36,7 +30,7 @@ interface LocalCoachStore {
   messagesByThread: Record<string, CoachMessage[]>;
   actionsById: Record<string, CoachActionRecord>;
   orchestratedPlan?: OrchestratedPlan | null;
-  pendingSztabPlan?: PendingSztabPlan | null;
+  orchestratedPlanClearedAt?: number;
   shoeOverrides?: {
     activityOverrides: Record<string, { shoeKey: string; reason: string }>;
     dateOverrides: Record<string, { shoeKey: string; reason: string }>;
@@ -283,7 +277,8 @@ function loadStore(): LocalCoachStore {
         ? (parsed.actionsById as Record<string, CoachActionRecord>)
         : defaults.actionsById,
       orchestratedPlan: (parsed.orchestratedPlan as OrchestratedPlan | null | undefined) ?? undefined,
-      pendingSztabPlan: (parsed.pendingSztabPlan as PendingSztabPlan | null | undefined) ?? undefined,
+      orchestratedPlanClearedAt:
+        typeof parsed.orchestratedPlanClearedAt === 'number' ? parsed.orchestratedPlanClearedAt : undefined,
       shoeOverrides: isPlainObj(parsed.shoeOverrides)
         ? {
             activityOverrides: isPlainObj((parsed.shoeOverrides as any).activityOverrides)
@@ -654,7 +649,6 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
     todayForecast: patterns.todayForecast,
     crossApp,
     orchestratedPlan: store.orchestratedPlan ?? null,
-    pendingSztabPlan: store.pendingSztabPlan ?? null,
     latestRun: latestRunAct
       ? {
           id: latestRunAct.id,
@@ -669,6 +663,23 @@ export function getSnapshotCoachDashboard(): CoachDashboardResponse {
   };
 }
 
+export function getHydratedSnapshotCoachState(): {
+  profile: CoachProfile;
+  memories: CoachMemoryItem[];
+  orchestratedPlan: OrchestratedPlan | null;
+  orchestratedPlanClearedAt?: number;
+  deletedMemoryIds: Record<string, number>;
+} {
+  const store = loadStore();
+  return {
+    profile: store.profile,
+    memories: store.memories,
+    orchestratedPlan: store.orchestratedPlan ?? null,
+    orchestratedPlanClearedAt: store.orchestratedPlanClearedAt,
+    deletedMemoryIds: store.deletedMemoryIds || {},
+  };
+}
+
 export function getSnapshotOrchestratedPlan(): OrchestratedPlan | null {
   return loadStore().orchestratedPlan ?? null;
 }
@@ -676,190 +687,16 @@ export function getSnapshotOrchestratedPlan(): OrchestratedPlan | null {
 export function setSnapshotOrchestratedPlan(plan: OrchestratedPlan | null): OrchestratedPlan | null {
   const store = loadStore();
   store.orchestratedPlan = plan;
+  if (plan === null) {
+    store.orchestratedPlanClearedAt = Date.now();
+  } else {
+    delete store.orchestratedPlanClearedAt;
+  }
   saveStore(store);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('biegatak:coach-store-updated'));
   }
   return store.orchestratedPlan ?? null;
-}
-
-export function getSnapshotPendingSztabPlan(): PendingSztabPlan | null {
-  return loadStore().pendingSztabPlan ?? null;
-}
-
-export function setSnapshotPendingSztabPlan(plan: PendingSztabPlan | null): PendingSztabPlan | null {
-  const store = loadStore();
-  if (plan) {
-    const decisions: Record<string, SztabSessionDecision> = { ...(plan.decisions || {}) };
-    for (const s of plan.sessions) {
-      if (!decisions[s.id]) decisions[s.id] = 'pending';
-    }
-    store.pendingSztabPlan = { ...plan, decisions };
-  } else {
-    store.pendingSztabPlan = null;
-  }
-  setLocalConfigUpdatedAt(Date.now());
-  saveStore(store, false);
-  cloudSync.scheduleSync();
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
-  }
-  return store.pendingSztabPlan ?? null;
-}
-
-const SZTAB_LEDGER_KEY = 'sztab_acceptance_ledger_v1';
-const SHARED_CALENDAR_KEY = 'paweldos.sharedCalendar.v1';
-
-export function decideSnapshotPendingSztabPlan(options: {
-  mode: 'accept_all' | 'accept_selected' | 'reject_all';
-  selectedIds?: string[];
-}): {
-  orchestratedPlan: OrchestratedPlan | null;
-  acceptedSessions: OrchestratedPlan['sessions'];
-  decisions: Record<string, SztabSessionDecision>;
-  proposalId: string | null;
-} {
-  const store = loadStore();
-  const pending = store.pendingSztabPlan;
-  if (!pending) {
-    return {
-      orchestratedPlan: store.orchestratedPlan ?? null,
-      acceptedSessions: [],
-      decisions: {},
-      proposalId: null,
-    };
-  }
-
-  const nowIso = new Date().toISOString();
-  const selectedSet = new Set(options.selectedIds || []);
-  const decisions: Record<string, SztabSessionDecision> = {};
-  const acceptedSessions: OrchestratedPlan['sessions'] = [];
-
-  for (const s of pending.sessions) {
-    const isAccepted =
-      options.mode === 'accept_all' ||
-      (options.mode === 'accept_selected' && selectedSet.has(s.id));
-    decisions[s.id] = isAccepted ? 'accepted' : 'rejected';
-    if (isAccepted) acceptedSessions.push(s);
-  }
-
-  // Merge accepted sessions by date into active orchestratedPlan (leaving unselected dates untouched)
-  let nextActive: OrchestratedPlan | null = store.orchestratedPlan ?? null;
-  if (acceptedSessions.length > 0) {
-    const acceptedDates = new Set(acceptedSessions.map((s) => s.date));
-    const preserved = (nextActive?.sessions || []).filter((s) => !acceptedDates.has(s.date));
-    const mergedSessions = [...preserved, ...acceptedSessions].sort((a, b) => a.date.localeCompare(b.date));
-    nextActive = {
-      ...(nextActive || {
-        id: pending.id,
-        orchestratedBy: 'sztab' as const,
-        directiveId: pending.directiveId,
-        priorityTier: pending.priorityTier,
-        weekStart: pending.weekStart,
-        weekEnd: pending.weekEnd,
-        syncedAt: pending.syncedAt,
-        updatedAt: nowIso,
-        rationale: pending.rationale,
-        mode: pending.mode,
-        sessions: [],
-      }),
-      directiveId: pending.directiveId ?? nextActive?.directiveId,
-      priorityTier: pending.priorityTier,
-      weekStart: pending.weekStart,
-      weekEnd: pending.weekEnd,
-      updatedAt: nowIso,
-      rationale: pending.rationale,
-      sessions: mergedSessions,
-    };
-    store.orchestratedPlan = nextActive;
-  }
-
-  // Clear pending inbox after decision
-  store.pendingSztabPlan = null;
-  setLocalConfigUpdatedAt(Date.now());
-  saveStore(store, false);
-
-  // Persist to sztab_acceptance_ledger_v1 and paweldos.sharedCalendar.v1
-  if (typeof window !== 'undefined') {
-    try {
-      const rawLedger = window.localStorage.getItem(SZTAB_LEDGER_KEY);
-      const ledger: Record<string, SztabAcceptanceLedgerEntry> = rawLedger ? JSON.parse(rawLedger) : {};
-      for (const s of pending.sessions) {
-        ledger[s.id] = {
-          sessionId: s.id,
-          proposalId: pending.proposalId,
-          sport: 'biegatak',
-          date: s.date,
-          status: decisions[s.id],
-          decidedAt: nowIso,
-        };
-      }
-      window.localStorage.setItem(SZTAB_LEDGER_KEY, JSON.stringify(ledger));
-    } catch {
-      // ignore storage errors
-    }
-
-    try {
-      const rawCal = window.localStorage.getItem(SHARED_CALENDAR_KEY);
-      const existingCal: SharedCalendarPayload = rawCal
-        ? JSON.parse(rawCal)
-        : { updatedAt: nowIso, weekStartIso: pending.weekStart, sessions: [] };
-      const byId = new Map<string, SharedCalendarSession>();
-      for (const item of existingCal.sessions || []) {
-        if (item && item.id) byId.set(item.id, item);
-      }
-      for (const s of pending.sessions) {
-        byId.set(s.id, {
-          id: s.id,
-          proposalId: pending.proposalId,
-          sport: 'biegatak',
-          date: s.date,
-          slot: s.slot,
-          durationMin: s.durationMin,
-          title: s.name,
-          focusLabel: s.modality,
-          intensity: s.intensity,
-          specSummary: `${s.distanceKm} km · ${s.durationMin}m`,
-          orchestratedBy: 'sztab',
-          acceptanceStatus: decisions[s.id],
-          status: decisions[s.id],
-          deepLink: `/biegatak/dist/index.html#/coach?plan=${encodeURIComponent(s.date)}`,
-        });
-      }
-      const nextCal: SharedCalendarPayload = {
-        updatedAt: nowIso,
-        weekStartIso: existingCal.weekStartIso || pending.weekStart,
-        proposalId: pending.proposalId,
-        sessions: Array.from(byId.values()).sort((a, b) => a.date.localeCompare(b.date)),
-      };
-      window.localStorage.setItem(SHARED_CALENDAR_KEY, JSON.stringify(nextCal));
-    } catch {
-      // ignore storage errors
-    }
-
-    window.dispatchEvent(new Event('biegatak:coach-store-updated'));
-  }
-
-  cloudSync.scheduleSync();
-  void cloudSync.createPeerNote({
-    fromApp: 'biegatak',
-    toApp: 'sztab',
-    category: 'goal_alignment',
-    priority: 'medium',
-    message: `BiegaTak ${options.mode === 'reject_all' ? 'rejected' : `accepted ${acceptedSessions.length}/${pending.sessions.length}`} running sessions for ${pending.weekStart}.`,
-    context: {
-      kind: 'plan_acceptance',
-      proposalId: pending.proposalId,
-      decisions,
-    },
-  });
-
-  return {
-    orchestratedPlan: nextActive,
-    acceptedSessions,
-    decisions,
-    proposalId: pending.proposalId,
-  };
 }
 
 export function updateSnapshotCoachProfile(
@@ -1069,8 +906,6 @@ export function getSnapshotCoachMessages(threadId: string): {
   return { messages, actions };
 }
 
-const SHARED_MEMORIES_KEY = 'paweldos.sharedMemories.v1';
-
 export function detectDurableMemoryCandidate(
   message: string,
 ): { category: string; fact: string } | null {
@@ -1097,39 +932,6 @@ export function detectDurableMemoryCandidate(
   return { category, fact };
 }
 
-export function mirrorMemoryToSharedMemories(memory: {
-  id: number | string;
-  category: string;
-  fact: string;
-  createdAt?: string;
-}): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const raw = window.localStorage.getItem(SHARED_MEMORIES_KEY);
-    const list: SharedMemoryItem[] = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    const nowIso = new Date().toISOString();
-    const idStr = `biegatak-${memory.id}`;
-    const entry: SharedMemoryItem = {
-      id: idStr,
-      source: 'biegatak',
-      category: memory.category,
-      fact: memory.fact,
-      createdAt: memory.createdAt || nowIso,
-      updatedAt: nowIso,
-    };
-    const filtered = arr.filter(
-      (item) =>
-        item &&
-        item.id !== idStr &&
-        !(item.source === 'biegatak' && item.fact.trim().toLowerCase() === memory.fact.trim().toLowerCase()),
-    );
-    window.localStorage.setItem(SHARED_MEMORIES_KEY, JSON.stringify([entry, ...filtered].slice(0, 200)));
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export function addSnapshotCoachMemory(category: string, fact: string): {
   ok: boolean;
   memory: CoachMemoryItem;
@@ -1145,7 +947,6 @@ export function addSnapshotCoachMemory(category: string, fact: string): {
   store.memories.unshift(memory);
   setLocalConfigUpdatedAt(Date.now());
   saveStore(store, false);
-  mirrorMemoryToSharedMemories(memory);
   cloudSync.scheduleSync();
   return { ok: true, memory };
 }
@@ -1400,38 +1201,6 @@ const SNAPSHOT_TOOL_SCHEMAS = [
     parameters: { type: 'object', properties: {} },
   },
   {
-    name: 'acknowledge_peer_coach_note',
-    description: 'Acknowledge an active peer note from Fieldwork once factored into running guidance.',
-    parameters: {
-      type: 'object',
-      properties: { noteId: { type: 'string' } },
-      required: ['noteId'],
-    },
-  },
-  {
-    name: 'leave_peer_coach_note',
-    description:
-      'Leave a prioritized handoff note for the Fieldwork Strength Coach or CruxLab Climbing Coach (e.g. heavy long run or trail climb fatigue warning).',
-    parameters: {
-      type: 'object',
-      properties: {
-        toApp: {
-          type: 'string',
-          enum: ['fieldwork', 'cruxlab'],
-          description: 'Target coaching lab (defaults to fieldwork).',
-        },
-        category: {
-          type: 'string',
-          enum: ['fatigue_warning', 'volume_adjustment', 'injury_caution', 'schedule_conflict', 'recovery_clear', 'goal_alignment'],
-        },
-        priority: { type: 'string', enum: ['low', 'medium', 'high'] },
-        message: { type: 'string' },
-        ttlHours: { type: 'number' },
-      },
-      required: ['category', 'priority', 'message'],
-    },
-  },
-  {
     name: 'save_coach_memory',
     description: 'Persist a durable coaching fact or constraint.',
     parameters: {
@@ -1487,26 +1256,6 @@ async function executeSnapshotTool(name: string, args: Record<string, any>): Pro
           ? `Cross-app: ${ctx.activePeerNotes?.length || 0} active Fieldwork notes, ${ctx.peerLoad?.length || 0} peer sessions`
           : 'No synced Fieldwork context cached',
       };
-    }
-    case 'acknowledge_peer_coach_note': {
-      const noteId = String(args.noteId || '').trim();
-      if (!noteId) return { output: { ok: false }, summary: 'Missing noteId' };
-      await cloudSync.ackPeerNote(noteId);
-      return { output: { ok: true, noteId }, summary: `Acknowledged Fieldwork note ${noteId}` };
-    }
-    case 'leave_peer_coach_note': {
-      const message = String(args.message || '').trim();
-      if (!message) return { output: { ok: false }, summary: 'Missing message' };
-      const toApp = args.toApp === 'cruxlab' ? 'cruxlab' : 'fieldwork';
-      await cloudSync.createPeerNote({
-        fromApp: 'biegatak',
-        toApp,
-        category: String(args.category || 'fatigue_warning'),
-        priority: String(args.priority || 'medium'),
-        message: message.slice(0, 600),
-        ttlHours: Number(args.ttlHours) || 48,
-      });
-      return { output: { ok: true, message }, summary: `Left handoff note for ${toApp === 'cruxlab' ? 'CruxLab' : 'Fieldwork'}` };
     }
     case 'save_coach_memory': {
       const res = addSnapshotCoachMemory(String(args.category || 'finding'), String(args.fact || ''));
