@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api, LiveApiError } from './lib/api';
-import { cloudSync, type CloudSyncStatus } from './lib/cloudSync';
+import { cloudSync, getRunRpeOverrides, type CloudSyncStatus } from './lib/cloudSync';
 import {
   extractRecentLiveRunsForSync,
   isSnapshotOverviewData,
@@ -210,7 +210,10 @@ export function App() {
             const recentRuns = extractRecentLiveRunsForSync(data, cfg.mode);
             let loadPushError: string | null = null;
             if (recentRuns.length > 0) {
-              const events = recentRuns.map(normalizeRunActivityToLoadEvent);
+              const rpeOverrides = getRunRpeOverrides();
+              const events = recentRuns.map((act) =>
+                normalizeRunActivityToLoadEvent(act, rpeOverrides[String(act.id)] || null),
+              );
               const pushRes = await cloudSync.pushLoadEvents(events);
               if (!pushRes.ok && pushRes.error) {
                 loadPushError = pushRes.error;

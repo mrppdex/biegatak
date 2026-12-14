@@ -26,6 +26,8 @@ import {
   isDemoBiegatakProfile,
   isSnapshotDemoActivityId,
   mergeBiegatakLocalAndRemote,
+  normalizeRunActivityToLoadEvent,
+  type RunRpeOverrideInput,
 } from './crossAppCoach';
 
 export interface CloudUser {
@@ -555,6 +557,61 @@ export async function storePasswordCredential(input: {
   } catch {
     return false;
   }
+}
+
+export function getRunRpeOverrides(): Record<string, RunRpeOverrideInput> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(COACH_STORE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    const overrides = parsed?.activityRpeOverrides;
+    return overrides && typeof overrides === 'object' && !Array.isArray(overrides) ? overrides : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveRunRpeOverride(
+  activity: import('../types/intervals').ActivitySummary,
+  input: { rpe: number; durationMin?: number },
+): Promise<RunRpeOverrideInput> {
+  const cleanRpe = Math.max(1, Math.min(10, Math.round(Number(input.rpe) * 10) / 10));
+  const cleanDur =
+    input.durationMin !== undefined && Number.isFinite(Number(input.durationMin))
+      ? Math.max(1, Math.min(1440, Math.round(Number(input.durationMin))))
+      : undefined;
+  const entry: RunRpeOverrideInput = {
+    rpe: cleanRpe,
+    ...(cleanDur !== undefined ? { durationMin: cleanDur } : {}),
+    rpeSource: 'athlete',
+    updatedAt: Date.now(),
+  };
+
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(COACH_STORE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      const next = {
+        ...(parsed && typeof parsed === 'object' ? parsed : {}),
+        activityRpeOverrides: {
+          ...(parsed?.activityRpeOverrides || {}),
+          [String(activity.id)]: entry,
+        },
+      };
+      window.localStorage.setItem(COACH_STORE_KEY, JSON.stringify(next));
+      window.dispatchEvent(new Event('biegatak:coach-store-updated'));
+      setLocalConfigUpdatedAt(Date.now());
+      cloudSync.schedulePush();
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  if (currentStatus.user) {
+    const loadEv = normalizeRunActivityToLoadEvent(activity, entry);
+    await cloudSync.pushLoadEvents([loadEv]).catch(() => null);
+  }
+  return entry;
 }
 
 export const cloudSync = {

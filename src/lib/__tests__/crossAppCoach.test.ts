@@ -314,4 +314,53 @@ describe('BiegaTak cross-app coach & sync', () => {
     assert.equal(mergedCleared.coachStore.orchestratedPlan, null);
     assert.equal(mergedCleared.coachStore.orchestratedPlanClearedAt, clearedAt);
   });
+
+  it('sets rpeSource=athlete for perceived_exertion or athlete override and rpeSource=derived for modality default (#87)', () => {
+    const baseRun = {
+      id: 'i221873334',
+      start_date_local: '2026-12-12T08:30:00',
+      type: 'Run',
+      name: 'Easy Run',
+      distance: 10160,
+      moving_time: 2880,
+      total_elevation_gain: 50,
+      icu_training_load: 65,
+    };
+
+    const derivedEv = normalizeRunActivityToLoadEvent(baseRun as any);
+    assert.equal(derivedEv.rpe, 5.5);
+    assert.equal(derivedEv.metadata?.rpeSource, 'derived');
+
+    const icuEv = normalizeRunActivityToLoadEvent({ ...baseRun, perceived_exertion: 7.5 } as any);
+    assert.equal(icuEv.rpe, 7.5);
+    assert.equal(icuEv.metadata?.rpeSource, 'athlete');
+
+    const overrideEv = normalizeRunActivityToLoadEvent(
+      { ...baseRun, perceived_exertion: 7.5 } as any,
+      { rpe: 8, durationMin: 52, rpeSource: 'athlete', updatedAt: 1000 },
+    );
+    assert.equal(overrideEv.rpe, 8);
+    assert.equal(overrideEv.durationMin, 52);
+    assert.equal(overrideEv.metadata?.rpeSource, 'athlete');
+
+    const merged = mergeBiegatakLocalAndRemote(
+      {
+        updatedAt: 2000,
+        coachStore: {
+          activityRpeOverrides: {
+            i221873334: { rpe: 8, durationMin: 52, rpeSource: 'athlete', updatedAt: 2000 },
+          },
+        },
+      },
+      {
+        updatedAt: 1000,
+        coachStore: {
+          activityRpeOverrides: {
+            i221873334: { rpe: 6, durationMin: 48, rpeSource: 'athlete', updatedAt: 1000 },
+          },
+        },
+      },
+    );
+    assert.equal(merged.coachStore.activityRpeOverrides.i221873334.rpe, 8);
+  });
 });

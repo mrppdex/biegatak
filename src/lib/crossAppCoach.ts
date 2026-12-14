@@ -121,15 +121,29 @@ function toMs(v: unknown): number {
   return 0;
 }
 
+export interface RunRpeOverrideInput {
+  rpe?: number | null;
+  durationMin?: number | null;
+  rpeSource?: 'athlete' | 'planned' | 'derived';
+  updatedAt?: number;
+}
+
 /**
  * Normalize a BiegaTak running activity into the shared training_load_events schema.
  */
-export function normalizeRunActivityToLoadEvent(act: ActivitySummary): CrossAppLoadEvent {
+export function normalizeRunActivityToLoadEvent(
+  act: ActivitySummary,
+  override?: RunRpeOverrideInput | null,
+): CrossAppLoadEvent {
   const occurredAt = act.start_date_local.includes('T')
     ? (act.start_date_local.endsWith('Z') ? act.start_date_local : `${act.start_date_local}Z`)
     : `${act.start_date_local}T12:00:00Z`;
   const localDate = act.start_date_local.slice(0, 10);
-  const durationMin = Math.max(1, Math.round((act.moving_time ?? 0) / 60));
+  const overrideDur = Number(override?.durationMin);
+  const durationMin =
+    Number.isFinite(overrideDur) && overrideDur >= 1 && overrideDur <= 1440
+      ? Math.round(overrideDur)
+      : Math.max(1, Math.round((act.moving_time ?? 0) / 60));
   const distanceKm = Number(((act.distance ?? 0) / 1000).toFixed(2));
   const elevationGainM = Math.round(act.total_elevation_gain ?? 0);
   const loadScore = Math.round((act.icu_training_load ?? durationMin * 1.1) * 10) / 10;
@@ -150,7 +164,20 @@ export function normalizeRunActivityToLoadEvent(act: ActivitySummary): CrossAppL
           ? 'run_long'
           : 'run_easy';
 
-  const rpe = isIntervals ? 8.5 : isThreshold ? 8 : isLong ? 7.5 : 5.5;
+  const overrideRpe = Number(override?.rpe);
+  const icuRpe = Number(act.perceived_exertion);
+  let rpe: number;
+  let rpeSource: 'athlete' | 'derived';
+  if (Number.isFinite(overrideRpe) && overrideRpe >= 1 && overrideRpe <= 10) {
+    rpe = Math.round(overrideRpe * 10) / 10;
+    rpeSource = 'athlete';
+  } else if (Number.isFinite(icuRpe) && icuRpe >= 1 && icuRpe <= 10) {
+    rpe = Math.round(icuRpe * 10) / 10;
+    rpeSource = 'athlete';
+  } else {
+    rpe = isIntervals ? 8.5 : isThreshold ? 8 : isLong ? 7.5 : 5.5;
+    rpeSource = 'derived';
+  }
   const lowerBodyLoad = clampScore(
     (distanceKm * 2.8 + elevationGainM * 0.06 + (isIntervals || isThreshold ? 22 : 8)),
   );
@@ -179,6 +206,7 @@ export function normalizeRunActivityToLoadEvent(act: ActivitySummary): CrossAppL
       name: act.name,
       avgHr: act.average_heartrate ?? null,
       origin: 'sync',
+      rpeSource,
     },
   };
 }
@@ -507,6 +535,23 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
   const useLocalRuntime = lTs('runtimeConfig') > 0 && lTs('runtimeConfig') >= rTs('runtimeConfig');
   const useLocalView = lTs('viewConfig') > 0 && lTs('viewConfig') >= rTs('viewConfig');
 
+  const localRpeOverrides = isPlainObject(localCoach.activityRpeOverrides)
+    ? localCoach.activityRpeOverrides
+    : {};
+  const remoteRpeOverrides = isPlainObject(remoteCoach.activityRpeOverrides)
+    ? remoteCoach.activityRpeOverrides
+    : {};
+  const mergedRpeOverrides: Record<string, any> = {};
+  for (const actId of new Set([...Object.keys(remoteRpeOverrides), ...Object.keys(localRpeOverrides)])) {
+    const lOv = localRpeOverrides[actId];
+    const rOv = remoteRpeOverrides[actId];
+    if (lOv && rOv) {
+      mergedRpeOverrides[actId] = toMs(lOv.updatedAt) >= toMs(rOv.updatedAt) ? lOv : rOv;
+    } else if (lOv || rOv) {
+      mergedRpeOverrides[actId] = lOv || rOv;
+    }
+  }
+
   return {
     app: 'biegatak',
     updatedAt: Math.max(localTs, remoteTs, 1),
@@ -539,6 +584,9 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
           ...(localCoach.shoeOverrides?.dateOverrides || {}),
         },
       },
+      ...(Object.keys(mergedRpeOverrides).length > 0
+        ? { activityRpeOverrides: mergedRpeOverrides }
+        : {}),
       deletedThreadIds: deletedThreads,
       deletedMemoryIds: deletedMemories,
       nextMemoryId: Math.max(Number(localCoach.nextMemoryId || 100), Number(remoteCoach.nextMemoryId || 100)),

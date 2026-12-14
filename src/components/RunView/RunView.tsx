@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Award, Bot, CheckCircle2, RefreshCw } from 'lucide-react';
 import { api } from '../../lib/api';
+import { getRunRpeOverrides, saveRunRpeOverride } from '../../lib/cloudSync';
 import { computeChannelRange } from '../../lib/colorScales';
 import { buildGhostSchedule, evaluateGhostAtTime } from '../../lib/ghostPacer';
 import {
@@ -52,6 +53,11 @@ export function RunView({
   const [highlightRange, setHighlightRange] = useState<[number, number] | null>(null);
   const [baseGhostPaceSecKm, setBaseGhostPaceSecKm] = useState(300);
   const [ghostOffsetSecKm, setGhostOffsetSecKm] = useState(0);
+  const [rpeOpen, setRpeOpen] = useState(false);
+  const [rpeInput, setRpeInput] = useState('7');
+  const [durationInput, setDurationInput] = useState('45');
+  const [rpeSaving, setRpeSaving] = useState(false);
+  const [savedRpeLabel, setSavedRpeLabel] = useState<number | null>(null);
 
   const playTimeRef = useRef(0);
   const lastFrameRef = useRef(0);
@@ -105,6 +111,16 @@ export function RunView({
         if (data.activity.average_speed && data.activity.average_speed > 0.5) {
           setBaseGhostPaceSecKm(Math.round(1000 / data.activity.average_speed));
         }
+        const existingOv = getRunRpeOverrides()[String(data.activity.id)];
+        const initRpe = existingOv?.rpe ?? data.activity.perceived_exertion;
+        setSavedRpeLabel(initRpe != null ? Number(initRpe) : null);
+        setRpeInput(String(initRpe ?? 7));
+        setDurationInput(
+          String(
+            existingOv?.durationMin ??
+              Math.max(1, Math.round((data.activity.moving_time ?? 2700) / 60)),
+          ),
+        );
         setLoading(false);
       })
       .catch((err) => {
@@ -319,6 +335,75 @@ export function RunView({
                 <Bot size={14} aria-hidden="true" />
                 <span className="run-coach-btn-full">Debrief with Coach</span>
                 <span className="run-coach-btn-short">Coach</span>
+              </button>
+            )}
+            {rpeOpen ? (
+              <form
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  background: 'var(--bg-surface)',
+                  padding: '4px 8px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const rpeVal = Number(rpeInput);
+                  const durVal = Number(durationInput);
+                  if (!Number.isFinite(rpeVal) || rpeVal < 1 || rpeVal > 10) return;
+                  setRpeSaving(true);
+                  try {
+                    const saved = await saveRunRpeOverride(bundle.activity, {
+                      rpe: rpeVal,
+                      ...(Number.isFinite(durVal) && durVal >= 1 ? { durationMin: durVal } : {}),
+                    });
+                    setSavedRpeLabel(saved.rpe ?? rpeVal);
+                    setRpeOpen(false);
+                  } finally {
+                    setRpeSaving(false);
+                  }
+                }}
+              >
+                <label className="mono" style={{ fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  RPE
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    step={0.5}
+                    value={rpeInput}
+                    onChange={(e) => setRpeInput(e.target.value)}
+                    style={{ width: 52, padding: '2px 4px', fontSize: '0.74rem' }}
+                  />
+                </label>
+                <label className="mono" style={{ fontSize: '0.72rem', display: 'flex', alignItems: 'center', gap: 4 }}>
+                  Min
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={durationInput}
+                    onChange={(e) => setDurationInput(e.target.value)}
+                    style={{ width: 52, padding: '2px 4px', fontSize: '0.74rem' }}
+                  />
+                </label>
+                <button type="submit" className="btn btn-primary" disabled={rpeSaving}>
+                  {rpeSaving ? '…' : 'Save'}
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => setRpeOpen(false)}>
+                  ×
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRpeOpen(true)}
+                aria-label="Log Run RPE"
+              >
+                {savedRpeLabel != null ? `RPE ${savedRpeLabel}` : 'Log RPE'}
               </button>
             )}
           </div>
