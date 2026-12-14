@@ -6,6 +6,102 @@ import type {
   ReadinessSnapshot,
 } from '../types/coach';
 
+export const RUNNING_ACTIVITY_TYPES = new Set(['Run', 'TrailRun', 'VirtualRun', 'Track']);
+export const SNAPSHOT_ACTIVITY_ID_RE = /^i9001\d{2}$/;
+export const SNAPSHOT_DEMO_ATHLETE_ID = 'DEMO-01';
+export const SNAPSHOT_DEMO_ATHLETE_NAME = 'alex rivera';
+
+export function isRunningActivityType(type: unknown): boolean {
+  return typeof type === 'string' && RUNNING_ACTIVITY_TYPES.has(type);
+}
+
+export function isSnapshotDemoActivityId(id: unknown): boolean {
+  return typeof id === 'string' && SNAPSHOT_ACTIVITY_ID_RE.test(id.trim());
+}
+
+export function isSnapshotOverviewData(
+  overview: { athlete?: { id?: string | null; name?: string | null } | null; activities?: Array<{ id?: unknown }> | null } | null | undefined,
+  mode?: 'live' | 'snapshot',
+): boolean {
+  if (mode === 'snapshot') return true;
+  if (!overview || typeof overview !== 'object') return false;
+  if (String(overview.athlete?.id || '').trim() === SNAPSHOT_DEMO_ATHLETE_ID) return true;
+  const activities = Array.isArray(overview.activities) ? overview.activities : [];
+  if (activities.length > 0 && activities.every((a) => isSnapshotDemoActivityId(a?.id))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extract recent real running activities (last 14 days, newest-first, up to 30) eligible for
+ * cross-app cloud load sync. Returns [] in snapshot/demo mode or for synthetic i9001xx IDs.
+ */
+export function extractRecentLiveRunsForSync(
+  overview: { athlete?: { id?: string | null; name?: string | null } | null; activities?: ActivitySummary[] | null } | null | undefined,
+  mode: 'live' | 'snapshot',
+  nowMs = Date.now(),
+): ActivitySummary[] {
+  if (mode !== 'live' || !overview || isSnapshotOverviewData(overview, mode)) return [];
+  if (!Array.isArray(overview.activities) || overview.activities.length === 0) return [];
+  const cutoff14d = nowMs - 14 * 24 * 3600 * 1000;
+  return overview.activities
+    .filter((a) => {
+      if (!a || !isRunningActivityType(a.type)) return false;
+      if (isSnapshotDemoActivityId(a.id)) return false;
+      const ts = Date.parse(a.start_date_local || '');
+      return Number.isFinite(ts) && ts >= cutoff14d;
+    })
+    .sort((a, b) => Date.parse(b.start_date_local || '') - Date.parse(a.start_date_local || ''))
+    .slice(0, 30);
+}
+
+function isDemoSnapshotGoal(goal: unknown): boolean {
+  if (!isPlainObject(goal)) return false;
+  const distance = String(goal.distance || '').trim().toLowerCase();
+  const targetLabel = String(goal.targetLabel || '').trim();
+  const horizon = String(goal.horizon || '').trim().toLowerCase();
+  if (distance === '10 km' && targetLabel === '39:50' && (!horizon || horizon === 'spring road block')) {
+    return true;
+  }
+  if (distance === 'half marathon' && targetLabel === '1:28:00' && (!horizon || horizon === 'autumn peak')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a CoachProfile is the untouched synthetic "Alex Rivera" Chamonix seed profile.
+ */
+export function isDemoBiegatakProfile(profile: unknown): boolean {
+  if (!isPlainObject(profile)) return false;
+  const name = String(profile.athleteName || '').trim().toLowerCase();
+  if (name !== SNAPSHOT_DEMO_ATHLETE_NAME) return false;
+
+  const abilities = isPlainObject(profile.abilities) ? profile.abilities : null;
+  if (
+    abilities &&
+    (abilities.updatedAt ||
+      abilities.recentRaceDistanceKm ||
+      abilities.recentRaceTimeSec ||
+      abilities.weeklyKmCap ||
+      abilities.maxLongRunKm)
+  ) {
+    return false;
+  }
+
+  const locationName = isPlainObject(profile.location) ? String(profile.location.name || '').trim().toLowerCase() : '';
+  if (locationName && locationName !== 'chamonix valley') return false;
+
+  const weekendRunTime = isPlainObject(profile.schedule) ? String(profile.schedule.weekendRunTime || '').trim() : '';
+  if (weekendRunTime && weekendRunTime !== '09:30') return false;
+
+  const goals = Array.isArray(profile.goals) ? profile.goals : [];
+  if (goals.length > 0 && !goals.every(isDemoSnapshotGoal)) return false;
+
+  return true;
+}
+
 function clampScore(v: unknown): number {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
@@ -106,7 +202,8 @@ export function evaluateRunningHandoffNotes(
   const notes: Array<any> = [];
 
   for (const act of activities) {
-    if (act.type !== 'Run' && act.type !== 'TrailRun') continue;
+    if (!isRunningActivityType(act.type)) continue;
+    if (isSnapshotDemoActivityId(act.id)) continue;
     const ev = normalizeRunActivityToLoadEvent(act);
     const ts = Date.parse(ev.occurredAt || '');
     const lowerBody = ev.lowerBodyLoad ?? 0;
@@ -344,9 +441,46 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
     }
   }
 
+  const localSectionTs = isPlainObject(local.sectionTimestamps) ? local.sectionTimestamps : {};
+  const remoteSectionTs = isPlainObject(remote.sectionTimestamps) ? remote.sectionTimestamps : {};
   const localTs = toMs(local.updatedAt);
   const remoteTs = toMs(remote.updatedAt);
-  const useLocal = localTs > 0 && localTs >= remoteTs;
+  const lTs = (k: string) => toMs(localSectionTs[k]) || localTs;
+  const rTs = (k: string) => toMs(remoteSectionTs[k]) || remoteTs;
+
+  const localProfile =
+    isPlainObject(localCoach.profile) && !isDemoBiegatakProfile(localCoach.profile)
+      ? localCoach.profile
+      : undefined;
+  const remoteProfile =
+    isPlainObject(remoteCoach.profile) && !isDemoBiegatakProfile(remoteCoach.profile)
+      ? remoteCoach.profile
+      : undefined;
+
+  let mergedProfile: any = undefined;
+  if (localProfile && remoteProfile) {
+    const localProfTs = lTs('coachProfile');
+    const remoteProfTs = rTs('coachProfile');
+    const pickLocalProfile = localProfTs > 0 && localProfTs >= remoteProfTs;
+    const chosen = pickLocalProfile ? localProfile : remoteProfile;
+    const other = pickLocalProfile ? remoteProfile : localProfile;
+    const chosenNameIsDemo = String(chosen.athleteName || '').trim().toLowerCase() === SNAPSHOT_DEMO_ATHLETE_NAME;
+    const otherName = String(other.athleteName || '').trim();
+    mergedProfile = {
+      ...chosen,
+      ...(chosenNameIsDemo && otherName && otherName.toLowerCase() !== SNAPSHOT_DEMO_ATHLETE_NAME
+        ? { athleteName: otherName }
+        : {}),
+      ...(chosen.abilities === undefined && other.abilities !== undefined
+        ? { abilities: other.abilities }
+        : {}),
+      ...(chosen.goals === undefined && other.goals !== undefined
+        ? { goals: other.goals }
+        : {}),
+    };
+  } else {
+    mergedProfile = localProfile || remoteProfile;
+  }
 
   const localPlan = isPlainObject(localCoach.orchestratedPlan) ? localCoach.orchestratedPlan : null;
   const remotePlan = isPlainObject(remoteCoach.orchestratedPlan) ? remoteCoach.orchestratedPlan : null;
@@ -366,17 +500,30 @@ export function mergeBiegatakLocalAndRemote(localRaw: any, remoteRaw: any): any 
       ? (localPendingTs >= remotePendingTs ? localPending : remotePending)
       : (localPending || remotePending || null);
 
+  const mergedSectionTs: Record<string, number> = {};
+  for (const k of new Set([...Object.keys(localSectionTs), ...Object.keys(remoteSectionTs)])) {
+    mergedSectionTs[k] = Math.max(toMs(localSectionTs[k]), toMs(remoteSectionTs[k]));
+  }
+
+  const useLocalRuntime = lTs('runtimeConfig') > 0 && lTs('runtimeConfig') >= rTs('runtimeConfig');
+  const useLocalView = lTs('viewConfig') > 0 && lTs('viewConfig') >= rTs('viewConfig');
+
   return {
     app: 'biegatak',
     updatedAt: Math.max(localTs, remoteTs, 1),
-    runtimeConfig: useLocal ? local.runtimeConfig || remote.runtimeConfig : remote.runtimeConfig || local.runtimeConfig,
-    viewConfig: useLocal ? local.viewConfig || remote.viewConfig : remote.viewConfig || local.viewConfig,
+    ...(Object.keys(mergedSectionTs).length > 0 ? { sectionTimestamps: mergedSectionTs } : {}),
+    runtimeConfig: useLocalRuntime
+      ? local.runtimeConfig || remote.runtimeConfig
+      : remote.runtimeConfig || local.runtimeConfig,
+    viewConfig: useLocalView
+      ? local.viewConfig || remote.viewConfig
+      : remote.viewConfig || local.viewConfig,
     coachStore: {
       todayAnchor:
         String(localCoach.todayAnchor || '') >= String(remoteCoach.todayAnchor || '')
           ? localCoach.todayAnchor
           : remoteCoach.todayAnchor,
-      profile: useLocal ? localCoach.profile || remoteCoach.profile : remoteCoach.profile || localCoach.profile,
+      ...(mergedProfile !== undefined ? { profile: mergedProfile } : {}),
       memories: [...memMap.values()],
       threads,
       messagesByThread,

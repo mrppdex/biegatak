@@ -232,28 +232,84 @@ function loadStore(): LocalCoachStore {
     const parsed = JSON.parse(raw) as Partial<LocalCoachStore> | null;
     const isPlainObj = (v: unknown): v is Record<string, unknown> =>
       Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-    if (
-      !isPlainObj(parsed) ||
-      !Array.isArray(parsed.threads) ||
-      !isPlainObj(parsed.profile) ||
-      !isPlainObj(parsed.profile.physiology) ||
-      !isPlainObj(parsed.profile.location) ||
-      typeof parsed.profile.physiology.vdotEstimate !== 'number' ||
-      typeof parsed.profile.physiology.thresholdPaceMps !== 'number' ||
-      !isPlainObj(parsed.actionsById) ||
-      !Array.isArray(parsed.memories) ||
-      !isPlainObj(parsed.messagesByThread) ||
-      typeof parsed.nextMemoryId !== 'number' ||
-      typeof parsed.nextMessageId !== 'number'
-    ) {
+    if (!isPlainObj(parsed)) {
       const fresh = buildInitialStore();
       saveStore(fresh, false);
       return fresh;
     }
-    const store = parsed as unknown as LocalCoachStore;
+
+    const defaults = buildInitialStore();
+    const rawProfile = isPlainObj(parsed.profile) ? (parsed.profile as Partial<CoachProfile>) : null;
+    const hydratedProfile: CoachProfile = rawProfile
+      ? {
+          ...defaults.profile,
+          ...rawProfile,
+          location: {
+            ...defaults.profile.location,
+            ...(isPlainObj(rawProfile.location) ? rawProfile.location : {}),
+          },
+          schedule: {
+            ...defaults.profile.schedule,
+            ...(isPlainObj(rawProfile.schedule) ? rawProfile.schedule : {}),
+          },
+          physiology: {
+            ...defaults.profile.physiology,
+            ...(isPlainObj(rawProfile.physiology) ? rawProfile.physiology : {}),
+            vdotEstimate:
+              typeof (rawProfile.physiology as any)?.vdotEstimate === 'number'
+                ? (rawProfile.physiology as any).vdotEstimate
+                : defaults.profile.physiology.vdotEstimate,
+            thresholdPaceMps:
+              typeof (rawProfile.physiology as any)?.thresholdPaceMps === 'number'
+                ? (rawProfile.physiology as any).thresholdPaceMps
+                : defaults.profile.physiology.thresholdPaceMps,
+          },
+          goals: Array.isArray(rawProfile.goals) ? rawProfile.goals : defaults.profile.goals,
+          standingRules: Array.isArray(rawProfile.standingRules)
+            ? rawProfile.standingRules
+            : defaults.profile.standingRules,
+        }
+      : defaults.profile;
+
+    const store: LocalCoachStore = {
+      todayAnchor: typeof parsed.todayAnchor === 'string' && parsed.todayAnchor ? parsed.todayAnchor : state.todayIso,
+      profile: hydratedProfile,
+      memories: Array.isArray(parsed.memories) ? parsed.memories : defaults.memories,
+      threads: Array.isArray(parsed.threads) ? parsed.threads : defaults.threads,
+      messagesByThread: isPlainObj(parsed.messagesByThread)
+        ? (parsed.messagesByThread as Record<string, CoachMessage[]>)
+        : defaults.messagesByThread,
+      actionsById: isPlainObj(parsed.actionsById)
+        ? (parsed.actionsById as Record<string, CoachActionRecord>)
+        : defaults.actionsById,
+      orchestratedPlan: (parsed.orchestratedPlan as OrchestratedPlan | null | undefined) ?? undefined,
+      pendingSztabPlan: (parsed.pendingSztabPlan as PendingSztabPlan | null | undefined) ?? undefined,
+      shoeOverrides: isPlainObj(parsed.shoeOverrides)
+        ? {
+            activityOverrides: isPlainObj((parsed.shoeOverrides as any).activityOverrides)
+              ? (parsed.shoeOverrides as any).activityOverrides
+              : {},
+            dateOverrides: isPlainObj((parsed.shoeOverrides as any).dateOverrides)
+              ? (parsed.shoeOverrides as any).dateOverrides
+              : {},
+          }
+        : defaults.shoeOverrides,
+      deletedThreadIds: isPlainObj(parsed.deletedThreadIds)
+        ? (parsed.deletedThreadIds as Record<string, number>)
+        : {},
+      deletedMemoryIds: isPlainObj(parsed.deletedMemoryIds)
+        ? (parsed.deletedMemoryIds as Record<string, number>)
+        : {},
+      nextMemoryId: typeof parsed.nextMemoryId === 'number' ? parsed.nextMemoryId : defaults.nextMemoryId,
+      nextMessageId: typeof parsed.nextMessageId === 'number' ? parsed.nextMessageId : defaults.nextMessageId,
+    };
+
     if (store.todayAnchor !== state.todayIso) {
       store.todayAnchor = state.todayIso;
-      saveStore(store, false);
+      // Preserve raw profile omission so demo profile does not leak back into localStorage
+      if (rawProfile) {
+        saveStore(store, false);
+      }
     }
     return store;
   } catch {

@@ -3,6 +3,7 @@ import {
   getSettings,
   getUser,
   handleAuthCallback,
+  hydrateSession,
   login,
   logout,
   oauthLogin,
@@ -21,7 +22,11 @@ import {
   setLocalConfigUpdatedAt,
 } from './runtimeConfig';
 import { loadViewConfig, saveViewConfig } from './viewConfig';
-import { mergeBiegatakLocalAndRemote } from './crossAppCoach';
+import {
+  isDemoBiegatakProfile,
+  isSnapshotDemoActivityId,
+  mergeBiegatakLocalAndRemote,
+} from './crossAppCoach';
 
 export interface CloudUser {
   id: string;
@@ -47,6 +52,7 @@ export interface CloudSyncStatus {
 
 const REV_KEY = 'paweldos.syncRevision.biegatak';
 const DEVICE_KEY = 'paweldos.deviceId';
+const SECTION_TS_KEY = 'paweldos.biegatakSectionTs';
 const COACH_STORE_KEY = 'biegatak.snapshotCoachStore.v1';
 const CROSS_APP_CACHE_KEY = 'biegatak.crossAppCache.v1';
 const CROSS_APP_QUEUE_KEY = 'biegatak.crossAppQueue.v1';
@@ -101,19 +107,147 @@ function emitStatus(patch: Partial<CloudSyncStatus>): void {
   for (const fn of listeners) fn(currentStatus);
 }
 
-async function apiJson<T>(path: string, init?: RequestInit, allowRefresh = true): Promise<T> {
+const GOTRUE_USER_KEY = 'gotrue.user';
+const DEMO_RUN_NOTE_DEDUPE_RE = /^bt-run-(?:cl-)?i9001\d{2}$/;
+const MAX_LOAD_EVENTS_PER_BATCH = 50;
+
+function readBrowserCookie(name: string): string {
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') return '';
+  try {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = new RegExp(`(?:^|; )${escaped}=([^;]*)`).exec(document.cookie);
+    if (!match) return '';
+    try {
+      return decodeURIComponent(match[1]).trim();
+    } catch {
+      return match[1].trim();
+    }
+  } catch {
+    return '';
+  }
+}
+
+export function getCloudAccessToken(explicitToken?: string): string {
+  if (typeof explicitToken === 'string' && explicitToken.trim()) {
+    return explicitToken.trim();
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(GOTRUE_USER_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const token = parsed?.token?.access_token;
+        if (typeof token === 'string' && token.trim()) {
+          return token.trim();
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return readBrowserCookie('nf_jwt');
+}
+
+export function isDemoRunPeerNote(note: unknown): boolean {
+  if (!note || typeof note !== 'object') return false;
+  const n = note as Record<string, any>;
+  if (typeof n.dedupeKey === 'string' && DEMO_RUN_NOTE_DEDUPE_RE.test(n.dedupeKey.trim())) {
+    return true;
+  }
+  if (n.context && typeof n.context === 'object' && isSnapshotDemoActivityId((n.context as any).activityId)) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeCoachStoreForCloud(coachStore: any): any {
+  if (!coachStore || typeof coachStore !== 'object' || Array.isArray(coachStore)) {
+    return coachStore ?? null;
+  }
+  const copy = structuredClone(coachStore);
+  if (isDemoBiegatakProfile(copy.profile)) {
+    delete copy.profile;
+  }
+  if (Array.isArray(copy.threads)) {
+    const demoIds = new Set<string>();
+    copy.threads = copy.threads.filter((t: any) => {
+      const id = String(t?.id || '');
+      if (id.startsWith('thread-demo-')) {
+        demoIds.add(id);
+        return false;
+      }
+      return true;
+    });
+    if (copy.messagesByThread && typeof copy.messagesByThread === 'object') {
+      for (const id of Object.keys(copy.messagesByThread)) {
+        if (demoIds.has(id) || id.startsWith('thread-demo-')) {
+          delete copy.messagesByThread[id];
+        }
+      }
+    }
+  }
+  if (Array.isArray(copy.memories)) {
+    copy.memories = copy.memories.filter((m: any) => {
+      const numId = Number(m?.id);
+      return !(Number.isFinite(numId) && numId > 0 && numId < 100);
+    });
+  }
+  if (copy.actionsById && typeof copy.actionsById === 'object') {
+    for (const [id, act] of Object.entries(copy.actionsById)) {
+      if (id.startsWith('act-demo-') && (act as any)?.status === 'pending') {
+        delete copy.actionsById[id];
+      }
+    }
+  }
+  return copy;
+}
+
+export function sanitizeSnapshotForCloud(snap: any): any {
+  if (!snap || typeof snap !== 'object' || Array.isArray(snap)) return snap;
+  const copy = structuredClone(snap);
+  if (copy.runtimeConfig && typeof copy.runtimeConfig === 'object') {
+    delete copy.runtimeConfig.deepseekApiKey;
+    delete copy.runtimeConfig.geminiApiKey;
+    delete copy.runtimeConfig.maptilerKey;
+    delete copy.runtimeConfig.backendToken;
+  }
+  if (copy.coachStore !== undefined) {
+    copy.coachStore = sanitizeCoachStoreForCloud(copy.coachStore);
+  }
+  return copy;
+}
+
+export async function apiJson<T>(
+  path: string,
+  init?: RequestInit,
+  allowRefresh = true,
+  overrideToken?: string,
+  deps?: {
+    refreshSessionFn?: () => Promise<string | null>;
+    hydrateSessionFn?: () => Promise<unknown>;
+  },
+): Promise<T> {
+  const token = getCloudAccessToken(overrideToken);
   const res = await fetch(path, {
     credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   });
   if (res.status === 401 && allowRefresh) {
-    const refreshed = await refreshSession().catch(() => null);
-    if (refreshed) {
-      return apiJson<T>(path, init, false);
+    const refreshFn = deps?.refreshSessionFn ?? refreshSession;
+    const hydrateFn = deps?.hydrateSessionFn ?? hydrateSession;
+    const refreshed = await refreshFn().catch(() => null);
+    if (typeof refreshed === 'string' && refreshed.trim()) {
+      return apiJson<T>(path, init, false, refreshed.trim(), deps);
+    }
+    await hydrateFn().catch(() => null);
+    const hydratedToken = getCloudAccessToken();
+    if (hydratedToken && hydratedToken !== token) {
+      return apiJson<T>(path, init, false, hydratedToken, deps);
     }
   }
   const text = await res.text();
@@ -132,7 +266,7 @@ async function apiJson<T>(path: string, init?: RequestInit, allowRefresh = true)
   return data as T;
 }
 
-function readLocalSnapshot() {
+export function readLocalSnapshot() {
   const rt = loadRuntimeConfig();
   const {
     deepseekApiKey: _d,
@@ -143,19 +277,30 @@ function readLocalSnapshot() {
   } = rt;
   const viewConfig = loadViewConfig();
   let coachStore: any = null;
+  let sectionTimestamps: Record<string, number> | undefined;
   try {
     const raw = window.localStorage.getItem(COACH_STORE_KEY);
     coachStore = raw ? JSON.parse(raw) : null;
   } catch {
     coachStore = null;
   }
-  return {
+  try {
+    const rawTs = window.localStorage.getItem(SECTION_TS_KEY);
+    const parsedTs = rawTs ? JSON.parse(rawTs) : null;
+    if (parsedTs && typeof parsedTs === 'object' && !Array.isArray(parsedTs)) {
+      sectionTimestamps = parsedTs;
+    }
+  } catch {
+    sectionTimestamps = undefined;
+  }
+  return sanitizeSnapshotForCloud({
     app: 'biegatak',
     updatedAt: getLocalConfigUpdatedAt(),
+    ...(sectionTimestamps && Object.keys(sectionTimestamps).length > 0 ? { sectionTimestamps } : {}),
     runtimeConfig: safeRt,
     viewConfig,
     coachStore,
-  };
+  });
 }
 
 function writeLocalSnapshot(snap: any): void {
@@ -184,14 +329,40 @@ function writeLocalSnapshot(snap: any): void {
       // ignore
     }
   }
-  setLocalConfigUpdatedAt(Number(snap.updatedAt || Date.now()));
+  if (snap.sectionTimestamps && typeof snap.sectionTimestamps === 'object' && !Array.isArray(snap.sectionTimestamps)) {
+    try {
+      window.localStorage.setItem(SECTION_TS_KEY, JSON.stringify(snap.sectionTimestamps));
+    } catch {
+      // ignore
+    }
+  }
+  const nextUpdatedAt = Number(snap.updatedAt || 0);
+  if (Number.isFinite(nextUpdatedAt) && nextUpdatedAt > 0) {
+    setLocalConfigUpdatedAt(nextUpdatedAt);
+  }
 }
 
-function hasLocalUserData(snap: any): boolean {
-  const threads = snap?.coachStore?.threads || [];
-  const hasCustomThreads = threads.some((t: any) => !String(t.id || '').startsWith('thread-demo-'));
-  const hasCustomMemories = (snap?.coachStore?.memories || []).some((m: any) => Number(m.id || 0) >= 100);
-  return hasCustomThreads || hasCustomMemories || getLocalConfigUpdatedAt() > 0;
+export function hasLocalUserData(snap: any): boolean {
+  const coach = snap?.coachStore;
+  const threads = Array.isArray(coach?.threads) ? coach.threads : [];
+  const hasCustomThreads = threads.some((t: any) => !String(t?.id || '').startsWith('thread-demo-'));
+  const hasCustomMemories = (Array.isArray(coach?.memories) ? coach.memories : []).some(
+    (m: any) => Number(m?.id || 0) >= 100,
+  );
+  const hasCustomProfile = Boolean(coach?.profile) && !isDemoBiegatakProfile(coach.profile);
+  const hasPlans = Boolean(coach?.orchestratedPlan || coach?.pendingSztabPlan);
+  const hasShoeOverrides =
+    Object.keys(coach?.shoeOverrides?.activityOverrides || {}).length > 0 ||
+    Object.keys(coach?.shoeOverrides?.dateOverrides || {}).length > 0;
+  const updatedAt = Number(snap?.updatedAt || 0);
+  return (
+    hasCustomThreads ||
+    hasCustomMemories ||
+    hasCustomProfile ||
+    hasPlans ||
+    hasShoeOverrides ||
+    (Number.isFinite(updatedAt) && updatedAt > 0)
+  );
 }
 
 async function syncSecretsOnHydrate(): Promise<void> {
@@ -298,34 +469,50 @@ function enqueueCrossAppOp(op: any): void {
   }
 }
 
-async function flushCrossAppQueue(): Promise<void> {
-  if (typeof window === 'undefined' || !currentStatus.user) return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+async function flushCrossAppQueue(): Promise<{ flushed: number; remaining: number }> {
+  if (typeof window === 'undefined' || !currentStatus.user) return { flushed: 0, remaining: 0 };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return { flushed: 0, remaining: 0 };
   let arr: any[] = [];
   try {
     const raw = window.localStorage.getItem(CROSS_APP_QUEUE_KEY);
     arr = raw ? JSON.parse(raw) : [];
   } catch {
-    return;
+    return { flushed: 0, remaining: 0 };
   }
-  if (!Array.isArray(arr) || arr.length === 0) return;
+  if (!Array.isArray(arr) || arr.length === 0) return { flushed: 0, remaining: 0 };
 
+  let flushed = 0;
   const remaining: any[] = [];
   for (let i = 0; i < arr.length; i++) {
     const item = arr[i];
     try {
       if (item.type === 'load') {
-        await apiJson('/api/coach/load', { method: 'POST', body: JSON.stringify({ events: item.events }) });
+        const cleanEvents = (Array.isArray(item.events) ? item.events : []).filter(
+          (ev: any) => !isSnapshotDemoActivityId(ev?.externalEventId ?? ev?.external_event_id),
+        );
+        if (cleanEvents.length === 0) continue;
+        for (let offset = 0; offset < cleanEvents.length; offset += MAX_LOAD_EVENTS_PER_BATCH) {
+          const batch = cleanEvents.slice(offset, offset + MAX_LOAD_EVENTS_PER_BATCH);
+          await apiJson('/api/coach/load', { method: 'POST', body: JSON.stringify({ events: batch }) });
+        }
+        flushed += 1;
       } else if (item.type === 'note') {
+        if (isDemoRunPeerNote(item.note)) continue;
         await apiJson('/api/coach/notes', { method: 'POST', body: JSON.stringify(item.note) });
+        flushed += 1;
       } else if (item.type === 'ack') {
         await apiJson(`/api/coach/notes/${encodeURIComponent(item.noteId)}/ack`, {
           method: 'POST',
           body: JSON.stringify({ acknowledgedByApp: 'biegatak' }),
         });
+        flushed += 1;
       }
     } catch (err: any) {
-      if (err?.status && err.status >= 400 && err.status < 500 && err.status !== 401) continue;
+      if (err?.status === 401 || err?.status === 403) {
+        remaining.push(...arr.slice(i));
+        break;
+      }
+      if (err?.status && err.status >= 400 && err.status < 500) continue;
       remaining.push(...arr.slice(i));
       break;
     }
@@ -335,6 +522,7 @@ async function flushCrossAppQueue(): Promise<void> {
   } catch {
     // ignore
   }
+  return { flushed, remaining: remaining.length };
 }
 
 export async function storePasswordCredential(input: {
@@ -511,8 +699,14 @@ export const cloudSync = {
     }
   },
 
-  async syncNow(mode: 'hydrate' | 'push' = 'push'): Promise<void> {
-    if (syncInFlight) return syncInFlight;
+  async syncNow(
+    mode: 'hydrate' | 'push' = 'push',
+    opts?: { pullBeforePush?: boolean },
+  ): Promise<void> {
+    if (syncInFlight) {
+      if (mode === 'hydrate') return syncInFlight;
+      await syncInFlight.catch(() => {});
+    }
     if (!currentStatus.user) {
       emitStatus({ state: 'signed_out' });
       return;
@@ -532,11 +726,16 @@ export const cloudSync = {
 
         let local = readLocalSnapshot();
         let baseRev = readRevision();
+        const needsPull =
+          mode === 'hydrate' ||
+          baseRev === 0 ||
+          Boolean(opts?.pullBeforePush) ||
+          !local?.coachStore?.profile;
 
-        if (mode === 'hydrate' || baseRev === 0) {
+        if (needsPull) {
           const remoteRes = await apiJson<{ revision: number; state: any }>('/api/sync/state/biegatak');
           if (remoteRes.state && remoteRes.revision > 0) {
-            if (!hasLocalUserData(local)) {
+            if (mode === 'hydrate' && !hasLocalUserData(local)) {
               writeLocalSnapshot(remoteRes.state);
               writeRevision(remoteRes.revision);
               emitStatus({
@@ -546,9 +745,17 @@ export const cloudSync = {
               });
               return;
             }
-            local = mergeBiegatakLocalAndRemote(local, remoteRes.state);
+            local = sanitizeSnapshotForCloud(mergeBiegatakLocalAndRemote(local, remoteRes.state));
             writeLocalSnapshot(local);
             baseRev = remoteRes.revision;
+          } else if (!hasLocalUserData(local)) {
+            writeRevision(0);
+            emitStatus({
+              state: 'synced',
+              revision: 0,
+              lastSyncedAt: new Date().toISOString(),
+            });
+            return;
           } else {
             baseRev = 0;
           }
@@ -560,7 +767,7 @@ export const cloudSync = {
             body: JSON.stringify({
               baseRevision: rev,
               schemaVersion: 1,
-              state: stateToPush,
+              state: sanitizeSnapshotForCloud(stateToPush),
               deviceId: getDeviceId(),
               clientUpdatedAt: new Date().toISOString(),
             }),
@@ -577,7 +784,7 @@ export const cloudSync = {
         } catch (err: any) {
           if (err?.status === 409 && err?.data) {
             const merged = err.data.serverState
-              ? mergeBiegatakLocalAndRemote(readLocalSnapshot(), err.data.serverState)
+              ? sanitizeSnapshotForCloud(mergeBiegatakLocalAndRemote(readLocalSnapshot(), err.data.serverState))
               : readLocalSnapshot();
             writeLocalSnapshot(merged);
             const retry = await pushAttempt(
@@ -682,17 +889,43 @@ export const cloudSync = {
     }
   },
 
-  async pushLoadEvents(events: CrossAppLoadEvent[]): Promise<void> {
-    if (!events.length || !currentStatus.user) return;
+  flushCrossAppQueue,
+
+  async pushLoadEvents(
+    events: CrossAppLoadEvent[],
+    opts?: { allowInSnapshot?: boolean },
+  ): Promise<{ ok: boolean; pushedCount: number; queued?: boolean; skipped?: boolean; error?: string }> {
+    const cleanEvents = (Array.isArray(events) ? events : []).filter(
+      (ev) => !isSnapshotDemoActivityId((ev as any)?.externalEventId ?? (ev as any)?.external_event_id),
+    );
+    if (!cleanEvents.length) return { ok: true, pushedCount: 0, skipped: true };
+    if (!opts?.allowInSnapshot && loadRuntimeConfig().mode !== 'live') {
+      return { ok: false, pushedCount: 0, skipped: true };
+    }
+    if (!currentStatus.user) {
+      return { ok: false, pushedCount: 0, skipped: true };
+    }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      enqueueCrossAppOp({ type: 'load', events });
-      return;
+      enqueueCrossAppOp({ type: 'load', events: cleanEvents });
+      return { ok: false, pushedCount: 0, queued: true };
     }
-    try {
-      await apiJson('/api/coach/load', { method: 'POST', body: JSON.stringify({ events }) });
-    } catch {
-      enqueueCrossAppOp({ type: 'load', events });
+    let pushedCount = 0;
+    for (let offset = 0; offset < cleanEvents.length; offset += MAX_LOAD_EVENTS_PER_BATCH) {
+      const batch = cleanEvents.slice(offset, offset + MAX_LOAD_EVENTS_PER_BATCH);
+      try {
+        await apiJson('/api/coach/load', { method: 'POST', body: JSON.stringify({ events: batch }) });
+        pushedCount += batch.length;
+      } catch (err: any) {
+        enqueueCrossAppOp({ type: 'load', events: cleanEvents.slice(offset) });
+        return {
+          ok: false,
+          pushedCount,
+          queued: true,
+          error: err?.message || 'Failed to push load events',
+        };
+      }
     }
+    return { ok: true, pushedCount };
   },
 
   async createPeerNote(note: {
@@ -704,16 +937,19 @@ export const cloudSync = {
     context?: Record<string, unknown>;
     dedupeKey?: string;
     ttlHours?: number;
-  }): Promise<void> {
-    if (!currentStatus.user) return;
+  }): Promise<{ ok: boolean; queued?: boolean; skipped?: boolean; error?: string }> {
+    if (isDemoRunPeerNote(note)) return { ok: true, skipped: true };
+    if (!currentStatus.user) return { ok: false, skipped: true };
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       enqueueCrossAppOp({ type: 'note', note });
-      return;
+      return { ok: false, queued: true };
     }
     try {
       await apiJson('/api/coach/notes', { method: 'POST', body: JSON.stringify(note) });
-    } catch {
+      return { ok: true };
+    } catch (err: any) {
       enqueueCrossAppOp({ type: 'note', note });
+      return { ok: false, queued: true, error: err?.message || 'Failed to create peer note' };
     }
   },
 

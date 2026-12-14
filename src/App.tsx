@@ -1,9 +1,19 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api, LiveApiError } from './lib/api';
 import { cloudSync, type CloudSyncStatus } from './lib/cloudSync';
-import { evaluateRunningHandoffNotes, normalizeRunActivityToLoadEvent } from './lib/crossAppCoach';
-import { clearBackendSession, loadRuntimeConfig, resetToSnapshotMode } from './lib/runtimeConfig';
+import {
+  evaluateRunningHandoffNotes,
+  extractRecentLiveRunsForSync,
+  isSnapshotOverviewData,
+  normalizeRunActivityToLoadEvent,
+} from './lib/crossAppCoach';
+import {
+  clearBackendSession,
+  loadRuntimeConfig,
+  resetToSnapshotMode,
+  setLocalConfigUpdatedAt,
+} from './lib/runtimeConfig';
 import { loadViewConfig, saveViewConfig } from './lib/viewConfig';
 import type { OverviewResponse, ViewConfig } from './types/intervals';
 import type { AuthUser } from './types/auth';
@@ -108,6 +118,9 @@ export function App() {
     version: BUILD_APP_VERSION,
     gitUpdatedAt: BUILD_APP_GIT_DATE,
   });
+  const allSportsRef = useRef(allSports);
+  allSportsRef.current = allSports;
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -137,79 +150,107 @@ export function App() {
     cloudSync.schedulePush();
   }, []);
 
-  const loadOverview = useCallback(async (includeAll: boolean) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const cfg = loadRuntimeConfig();
-      if (cfg.mode === 'live') {
-        try {
-          const status = await api.getStatus();
-          setCurrentUser(status.user ?? null);
-          setIntervalsConfigured(Boolean(status.configured));
-          if (!status.configured) {
-            setOverview(null);
-            return;
-          }
-        } catch (statusErr: any) {
-          if (statusErr instanceof LiveApiError && statusErr.status === 401) {
-            clearBackendSession({ silentTimestamp: true });
-            setCurrentUser(null);
-            setIntervalsConfigured(true);
-            setNotice('Live Backend session expired. Open your Account menu to reconnect.');
-            const fallbackData = await api.getOverview(includeAll);
-            setOverview(fallbackData);
-            return;
-          }
-          throw statusErr;
-        }
-      } else {
-        setCurrentUser(null);
-        setIntervalsConfigured(true);
-      }
-      const data = await api.getOverview(includeAll);
-      setOverview(data);
+  const loadOverview = useCallback(
+    async (includeAll: boolean, opts?: { pushCloudState?: boolean }) => {
+      const reqSeq = ++loadSeqRef.current;
+      setLoading(true);
+      setError(null);
       try {
-        const complianceByActivityId: Record<string, number> = {};
-        for (const a of data.activities ?? []) {
-          if (a?.id && typeof a.compliance === 'number') {
-            complianceByActivityId[String(a.id)] = a.compliance;
+        const cfg = loadRuntimeConfig();
+        if (cfg.mode === 'live') {
+          try {
+            const status = await api.getStatus();
+            if (reqSeq !== loadSeqRef.current) return;
+            setCurrentUser(status.user ?? null);
+            setIntervalsConfigured(Boolean(status.configured));
+            if (!status.configured) {
+              setOverview(null);
+              return;
+            }
+          } catch (statusErr: any) {
+            if (statusErr instanceof LiveApiError && statusErr.status === 401) {
+              clearBackendSession({ silentTimestamp: true });
+              setCurrentUser(null);
+              setIntervalsConfigured(true);
+              setNotice('Live Backend session expired. Open your Account menu to reconnect.');
+              const fallbackData = await api.getOverview(includeAll);
+              if (reqSeq !== loadSeqRef.current) return;
+              setOverview(fallbackData);
+              return;
+            }
+            throw statusErr;
+          }
+        } else {
+          setCurrentUser(null);
+          setIntervalsConfigured(true);
+        }
+        const data = await api.getOverview(includeAll);
+        if (reqSeq !== loadSeqRef.current) return;
+        setOverview(data);
+
+        const isLiveRealOverview = cfg.mode === 'live' && !isSnapshotOverviewData(data, cfg.mode);
+        if (isLiveRealOverview) {
+          try {
+            const complianceByActivityId: Record<string, number> = {};
+            for (const a of data.activities ?? []) {
+              if (a?.id && typeof a.compliance === 'number') {
+                complianceByActivityId[String(a.id)] = a.compliance;
+              }
+            }
+            window.localStorage.setItem(
+              'biegatak.intervalsEventsCache.v1',
+              JSON.stringify({
+                updatedAt: new Date().toISOString(),
+                events: data.events ?? [],
+                complianceByActivityId,
+              }),
+            );
+          } catch {
+            // ignore storage quota errors
+          }
+
+          if (cloudSync.getStatus().user) {
+            const recentRuns = extractRecentLiveRunsForSync(data, cfg.mode);
+            let loadPushError: string | null = null;
+            if (recentRuns.length > 0) {
+              const events = recentRuns.map(normalizeRunActivityToLoadEvent);
+              const handoffNotes = evaluateRunningHandoffNotes(recentRuns);
+              const pushRes = await cloudSync.pushLoadEvents(events);
+              if (!pushRes.ok && pushRes.error) {
+                loadPushError = pushRes.error;
+              }
+              for (const n of handoffNotes) {
+                await cloudSync.createPeerNote(n);
+              }
+            }
+            await cloudSync.flushCrossAppQueue();
+            if (opts?.pushCloudState) {
+              setLocalConfigUpdatedAt(Date.now());
+              await cloudSync.syncNow('push', { pullBeforePush: true });
+              await cloudSync.refreshCrossAppContext().catch(() => {});
+              const postStatus = cloudSync.getStatus();
+              if (postStatus.state === 'error' || loadPushError) {
+                setNotice(
+                  `Intervals.icu synced, but cloud sync encountered an issue (${postStatus.error || loadPushError}). Will retry automatically.`,
+                );
+              }
+            }
           }
         }
-        window.localStorage.setItem(
-          'biegatak.intervalsEventsCache.v1',
-          JSON.stringify({
-            updatedAt: new Date().toISOString(),
-            events: data.events ?? [],
-            complianceByActivityId,
-          }),
-        );
-      } catch {
-        // ignore storage quota errors
-      }
-      if (cloudSync.getStatus().user && Array.isArray(data.activities)) {
-        const cutoff14d = Date.now() - 14 * 24 * 3600 * 1000;
-        const recentRuns = data.activities
-          .filter((a) => (a.type === 'Run' || a.type === 'TrailRun') && Date.parse(a.start_date_local) >= cutoff14d)
-          .slice(0, 30);
-        if (recentRuns.length > 0) {
-          const events = recentRuns.map(normalizeRunActivityToLoadEvent);
-          const handoffNotes = evaluateRunningHandoffNotes(recentRuns);
-          void cloudSync.pushLoadEvents(events);
-          for (const n of handoffNotes) {
-            void cloudSync.createPeerNote(n);
-          }
+      } catch (err: any) {
+        if (reqSeq !== loadSeqRef.current) return;
+        setError(err?.message || 'Could not load Intervals.icu overview');
+      } finally {
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
         }
       }
-    } catch (err: any) {
-      setError(err?.message || 'Could not load Intervals.icu overview');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
-    loadOverview(allSports);
+    void loadOverview(allSports);
   }, [allSports, loadOverview]);
 
   useEffect(() => {
@@ -220,7 +261,7 @@ export function App() {
         if (res.user) {
           setConfig(loadViewConfig());
           setConfigVersion((v) => v + 1);
-          void loadOverview(false);
+          void loadOverview(allSportsRef.current);
         }
         if (res.callbackType === 'invite' && res.inviteToken) {
           setInviteToken(res.inviteToken);
@@ -308,7 +349,7 @@ export function App() {
     try {
       const cfg = loadRuntimeConfig();
       await api.syncAll();
-      await loadOverview(allSports);
+      await loadOverview(allSports, { pushCloudState: cfg.mode === 'live' });
       if (cfg.mode === 'snapshot') {
         setNotice(
           'Public Snapshot active — showing synthetic Chamonix telemetry. Configure an external backend in Settings for live Intervals.icu sync.'
