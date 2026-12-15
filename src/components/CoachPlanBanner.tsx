@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CalendarClock, Layers, Send } from 'lucide-react';
+import { CalendarClock, ChevronDown, ChevronUp, Layers, Send } from 'lucide-react';
 import {
   getSnapshotOrchestratedPlan,
   setSnapshotOrchestratedPlan,
@@ -12,6 +12,7 @@ import type { OrchestratedPlan, OrchestratedRunningSession } from '../types/coac
 interface CoachPlanBannerProps {
   orchestratedPlan?: OrchestratedPlan | null;
   compact?: boolean;
+  defaultCollapsed?: boolean;
 }
 
 const TIER_LABEL: Record<OrchestratedPlan['priorityTier'], string> = {
@@ -44,7 +45,9 @@ export function getPlanOriginBadgeLabel(
 export function CoachPlanBanner({
   orchestratedPlan,
   compact = false,
+  defaultCollapsed = true,
 }: CoachPlanBannerProps) {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [storedPlan, setStoredPlan] = useState<OrchestratedPlan | null>(() =>
     orchestratedPlan ?? getSnapshotOrchestratedPlan(),
   );
@@ -197,7 +200,7 @@ export function CoachPlanBanner({
         borderColor: 'rgba(245, 158, 11, 0.35)',
         background:
           'linear-gradient(135deg, rgba(245, 158, 11, 0.08), rgba(15, 23, 42, 0.02))',
-        marginBottom: compact ? '0.65rem' : '1rem',
+        marginBottom: compact ? '0.65rem' : 0,
       }}
     >
       <div
@@ -206,7 +209,7 @@ export function CoachPlanBanner({
           display: 'flex',
           flexDirection: 'column',
           gap: '0.6rem',
-          padding: compact ? '0.65rem 0.85rem' : '0.85rem 1rem',
+          padding: collapsed ? '0.55rem 0.9rem' : compact ? '0.65rem 0.85rem' : '0.85rem 1rem',
         }}
       >
         <div
@@ -218,7 +221,26 @@ export function CoachPlanBanner({
             gap: '0.5rem',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-expanded={!collapsed}
+            aria-controls="coach-plan-banner-body"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              flexWrap: 'wrap',
+              flex: '1 1 auto',
+              minBlockSize: 'var(--target-size)',
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              color: 'inherit',
+              cursor: 'pointer',
+              textAlign: 'left',
+            }}
+          >
             <span className="pill pill-coach">
               <Layers size={12} aria-hidden="true" />
               {planBadgeLabel}
@@ -230,7 +252,23 @@ export function CoachPlanBanner({
               <CalendarClock size={12} aria-hidden="true" style={{ marginRight: 4, verticalAlign: '-2px' }} />
               {plan.weekStart} – {plan.weekEnd}
             </span>
-          </div>
+            <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-secondary, var(--text-muted))' }}>
+              · {plan.sessions.length} {plan.sessions.length === 1 ? 'session' : 'sessions'}
+            </span>
+            <span
+              className="mono"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.25rem',
+                fontSize: '0.7rem',
+                color: 'var(--text-muted)',
+              }}
+            >
+              {collapsed ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronUp size={14} aria-hidden="true" />}
+              <span>{collapsed ? 'Show plan' : 'Hide plan'}</span>
+            </span>
+          </button>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
             <button
@@ -258,89 +296,93 @@ export function CoachPlanBanner({
           </div>
         )}
 
-        {plan.rationale && (
-          <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary, var(--text-muted))' }}>
-            {plan.rationale}
-          </p>
-        )}
+        {!collapsed && (
+          <div id="coach-plan-banner-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+            {plan.rationale && (
+              <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-secondary, var(--text-muted))' }}>
+                {plan.rationale}
+              </p>
+            )}
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap: '0.55rem',
-          }}
-        >
-          {plan.sessions.map((s) => {
-            const isToday = s.date === todayIso;
-            const workStep = s.steps?.find((st) => st.targetType === 'pace') ?? s.steps?.[0];
-            const hrStep = s.steps?.find((st) => st.targetType === 'hr');
-            const sessionBadge = getPlanOriginBadgeLabel(s.origin ?? plan.origin, plan.orchestratedBy);
-            return (
-              <div
-                key={s.id}
-                style={{
-                  border: isToday
-                    ? '1px solid rgba(245, 158, 11, 0.55)'
-                    : '1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))',
-                  borderRadius: 8,
-                  padding: '0.55rem 0.65rem',
-                  background: isToday ? 'rgba(245, 158, 11, 0.08)' : 'rgba(15, 23, 42, 0.04)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.3rem',
-                }}
-              >
-                <div
-                  className="mono"
-                  style={{
-                    fontSize: '0.68rem',
-                    color: 'var(--text-muted)',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '0.35rem',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    {s.date}
-                    {isToday && (
-                      <span className="pill pill-warn" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
-                        TODAY
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: '0.55rem',
+              }}
+            >
+              {plan.sessions.map((s) => {
+                const isToday = s.date === todayIso;
+                const workStep = s.steps?.find((st) => st.targetType === 'pace') ?? s.steps?.[0];
+                const hrStep = s.steps?.find((st) => st.targetType === 'hr');
+                const sessionBadge = getPlanOriginBadgeLabel(s.origin ?? plan.origin, plan.orchestratedBy);
+                return (
+                  <div
+                    key={s.id}
+                    style={{
+                      border: isToday
+                        ? '1px solid rgba(245, 158, 11, 0.55)'
+                        : '1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))',
+                      borderRadius: 8,
+                      padding: '0.55rem 0.65rem',
+                      background: isToday ? 'rgba(245, 158, 11, 0.08)' : 'rgba(15, 23, 42, 0.04)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.3rem',
+                    }}
+                  >
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: '0.68rem',
+                        color: 'var(--text-muted)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.35rem',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        {s.date}
+                        {isToday && (
+                          <span className="pill pill-warn" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                            TODAY
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                  <span className="pill pill-coach" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
-                    {sessionBadge}
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</div>
-                <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-secondary, var(--text-muted))' }}>
-                  {MODALITY_LABEL[s.modality] ?? s.modality} · {s.distanceKm} km · {s.durationMin}m · {s.intensity.toUpperCase()}
-                  {workStep?.targetValue ? ` · ${workStep.targetValue}` : ''}
-                  {hrStep?.targetValue && hrStep.targetValue !== workStep?.targetValue
-                    ? ` (${hrStep.targetValue})`
-                    : ''}
-                </div>
-                {s.steps && s.steps.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2 }}>
-                    {s.steps.slice(0, 4).map((st, idx) => (
-                      <div
-                        key={idx}
-                        className="mono"
-                        style={{ fontSize: '0.65rem', color: 'var(--text-muted)' }}
-                      >
-                        {idx + 1}. {st.label}
-                        {st.durationMin ? ` (${st.durationMin}m)` : ''}
-                        {st.targetValue ? ` · ${st.targetValue}` : ''}
+                      <span className="pill pill-coach" style={{ padding: '0.05rem 0.35rem', fontSize: '0.6rem' }}>
+                        {sessionBadge}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>{s.name}</div>
+                    <div className="mono" style={{ fontSize: '0.68rem', color: 'var(--text-secondary, var(--text-muted))' }}>
+                      {MODALITY_LABEL[s.modality] ?? s.modality} · {s.distanceKm} km · {s.durationMin}m · {s.intensity.toUpperCase()}
+                      {workStep?.targetValue ? ` · ${workStep.targetValue}` : ''}
+                      {hrStep?.targetValue && hrStep.targetValue !== workStep?.targetValue
+                        ? ` (${hrStep.targetValue})`
+                        : ''}
+                    </div>
+                    {s.steps && s.steps.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 2 }}>
+                        {s.steps.slice(0, 4).map((st, idx) => (
+                          <div
+                            key={idx}
+                            className="mono"
+                            style={{ fontSize: '0.65rem', color: 'var(--text-muted)' }}
+                          >
+                            {idx + 1}. {st.label}
+                            {st.durationMin ? ` (${st.durationMin}m)` : ''}
+                            {st.targetValue ? ` · ${st.targetValue}` : ''}
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

@@ -134,7 +134,7 @@ export function CommandCenter({
         </div>
       </section>
 
-      <CoachPlanBanner />
+      <CoachPlanBanner defaultCollapsed />
 
       {/* Hero: Global 3D Route Map + Fitness & Readiness */}
       <section className="cc-hero">
