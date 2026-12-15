@@ -246,7 +246,7 @@ export function VolumeTargetsPanel({
           <div
             className="volume-bars-grid"
             style={{
-              gridTemplateColumns: `repeat(${Math.max(1, buckets.length)}, minmax(22px, 1fr))`,
+              gridTemplateColumns: `repeat(${Math.max(1, buckets.length)}, minmax(32px, 1fr))`,
             }}
           >
           {buckets.map((b, i) => {
@@ -288,8 +288,16 @@ export function VolumeTargetsPanel({
                       : 'linear-gradient(180deg, rgba(56,189,248,0.72), rgba(56,189,248,0.28))',
                   }}
                 />
-                <span className="mono" style={{ fontSize: '0.56rem', color: 'var(--text-muted)' }}>
-                  {i % 2 === 0 ? label : ''}
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '0.56rem',
+                    color: 'var(--text-muted)',
+                    whiteSpace: 'nowrap',
+                    lineHeight: 1.2,
+                  }}
+                >
+                  {label}
                 </span>
               </div>
             );
