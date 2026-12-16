@@ -52,6 +52,16 @@ export interface CloudSyncStatus {
   error: string | null;
 }
 
+export interface McpTokenMetadata {
+  id: string;
+  label: string;
+  tokenPrefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+
 const REV_KEY = 'paweldos.syncRevision.biegatak';
 const DEVICE_KEY = 'paweldos.deviceId';
 const SECTION_TS_KEY = 'paweldos.biegatakSectionTs';
@@ -1029,5 +1039,53 @@ export const cloudSync = {
     } catch {
       enqueueCrossAppOp({ type: 'ack', noteId });
     }
+  },
+
+  async listMcpTokens(): Promise<{
+    tokens: McpTokenMetadata[];
+    endpoints: { proxy: string; direct: string };
+  }> {
+    if (!currentStatus.user) {
+      return { tokens: [], endpoints: { proxy: '', direct: '' } };
+    }
+    return apiJson<{
+      tokens: McpTokenMetadata[];
+      endpoints: { proxy: string; direct: string };
+    }>('/api/sync/mcp-tokens');
+  },
+
+  async createMcpToken(input: {
+    label: string;
+    expiresInDays?: number | null;
+  }): Promise<{ ok: true; token: string; key: McpTokenMetadata }> {
+    if (!currentStatus.user) {
+      throw new Error('Sign in required to create an MCP access key.');
+    }
+    const label = String(input?.label || '').trim();
+    if (!label) {
+      throw new Error('Key label is required.');
+    }
+    const body: { label: string; expiresInDays?: number | null } = { label };
+    if (input.expiresInDays !== undefined) {
+      body.expiresInDays = input.expiresInDays;
+    }
+    return apiJson<{ ok: true; token: string; key: McpTokenMetadata }>('/api/sync/mcp-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  async revokeMcpToken(id: string): Promise<{ ok: true; revokedId: string; key: McpTokenMetadata }> {
+    if (!currentStatus.user) {
+      throw new Error('Sign in required to revoke an MCP access key.');
+    }
+    const trimmed = String(id || '').trim();
+    if (!trimmed) {
+      throw new Error('Token ID is required.');
+    }
+    return apiJson<{ ok: true; revokedId: string; key: McpTokenMetadata }>(
+      `/api/sync/mcp-tokens/${encodeURIComponent(trimmed)}`,
+      { method: 'DELETE' },
+    );
   },
 };
